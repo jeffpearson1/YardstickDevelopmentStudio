@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod batch;
+pub mod chat;
 pub mod branches;
 pub mod designer;
 pub mod docs;
@@ -90,16 +91,15 @@ pub fn recipe_status_badge(app: &StudioApp, ui: &mut Ui, id: &str) -> bool {
 }
 
 /// The pages of the open recipe, shown as tabs under its header.
-pub const RECIPE_TABS: [(View, &str, &str); 5] = [
+pub const RECIPE_TABS: [(View, &str, &str); 4] = [
     (View::Designer, theme::icon::EDIT, "Design"),
     (View::Editor, theme::icon::CODE, "YAML"),
     (View::TestBench, theme::icon::CHECKLIST, "Test"),
     (View::Icons, theme::icon::PHOTO, "Icon"),
-    (View::Agent, theme::icon::ROBOT, "Agent"),
 ];
 
-/// Shows one of the open recipe's pages, pointing the icon finder and the
-/// agent at it so every tab works on the same app.
+/// Shows one of the open recipe's pages, pointing the icon finder at it so
+/// every tab works on the same app.
 pub fn open_recipe_tab(app: &mut StudioApp, view: View) {
     let Some(id) = app.recipe.as_ref().map(|r| r.id.clone()) else { return };
     match view {
@@ -109,7 +109,6 @@ pub fn open_recipe_tab(app: &mut StudioApp, view: View) {
             let file = app.recipes.iter().find(|r| r.id == id).map(|r| r.meta.icon_file.clone()).unwrap_or_default();
             app.icons.auto_search = file.is_empty() || !app.ws_cache.icons.iter().any(|i| i.eq_ignore_ascii_case(&file));
         }
-        View::Agent => app.agent.focus(&id),
         _ => {}
     }
     app.view = view;
@@ -290,6 +289,7 @@ fn rename_open_recipe(app: &mut StudioApp, new_id: &str, rename_icon: bool) -> R
     let new_id = new_id.trim().to_string();
     batch::recipe_renamed(app, &old_id, &new_id);
     app.agent.rename(&old_id, &new_id);
+    chat::rename(app, &old_id, &new_id);
     if app.icons.recipe_id.as_deref().is_some_and(|i| i.eq_ignore_ascii_case(&old_id)) {
         app.icons.recipe_id = Some(new_id.clone());
     }
@@ -470,7 +470,7 @@ mod tests {
         app.batch.batch = Some(list);
         assert!(app.open_recipe_by_id("app"));
         app.agent.focus("app");
-        app.agent.draft.notes = "keep me".into();
+        app.agent.draft.freeform = "keep me".into();
         // An unsaved edit travels with the rename.
         let r = app.recipe.as_mut().unwrap();
         r.text = r.text.replace("displayName: App", "displayName: App Two");
@@ -489,7 +489,7 @@ mod tests {
         let item = &app.batch.batch.as_ref().unwrap().items[0];
         assert_eq!((item.existing_recipe.as_str(), item.recipes.as_slice()), ("app-two", ["app-two".to_string()].as_slice()));
         app.agent.focus("app-two");
-        assert_eq!(app.agent.draft.notes, "keep me");
+        assert_eq!(app.agent.draft.freeform, "keep me");
         // A taken id is refused with a message, and nothing moves.
         assert!(rename_open_recipe(&mut app, "broken", true).unwrap_err().contains("already exists"));
         assert!(dev.join("app-two.yaml").is_file());

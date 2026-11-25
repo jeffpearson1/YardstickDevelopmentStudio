@@ -638,7 +638,7 @@ fn apply_removal(app: &mut StudioApp, scope: &RemoveScope, keep_editor: bool) {
     if !keep_editor
         && let Some(id) = removed_open
     {
-        let recipe_tab = matches!(app.view, View::Designer | View::Editor | View::TestBench | View::Agent)
+        let recipe_tab = matches!(app.view, View::Designer | View::Editor | View::TestBench)
             || (app.view == View::Icons && app.icons.batch_item.is_none() && app.icons.recipe_id.as_deref() == Some(id.as_str()));
         app.recipe = None;
         if recipe_tab {
@@ -789,7 +789,7 @@ pub fn open_saved(app: &mut StudioApp, dir: &Path) {
     match Batch::load(dir) {
         Ok(mut b) => {
             // A run interrupted by closing the Studio is not running any more;
-            // one still going (an Agent tab run, say) keeps its status.
+            // one still going (a chat turn, say) keeps its status.
             if !crate::workflow::works_on(app, &b.id) {
                 for it in &mut b.items {
                     if matches!(it.status, ItemStatus::Running | ItemStatus::Queued) {
@@ -826,7 +826,7 @@ pub(crate) fn task_for(app: &StudioApp, b: &Batch, idx: usize) -> Option<AgentTa
     if !it.is_recipe_work() {
         return None;
     }
-    // Runs started from a recipe's Agent tab repeat exactly what was asked.
+    // Runs started from a recipe's chat repeat exactly what was asked.
     if let Some(task) = it.explicit_task() {
         return Some(task);
     }
@@ -880,7 +880,7 @@ pub fn start_next(app: &mut StudioApp) {
     if parallel <= 1 && any_agent_running(app) {
         return;
     }
-    // Other agents (the Agent tab, an extraction) still run alone.
+    // Other agents (a chat turn, an extraction) still run alone.
     if parallel > 1
         && app.jobs.iter().any(|j| j.proc.is_running() && matches!(j.kind, JobKind::Agent { batch_item: None, .. } | JobKind::BatchExtract { .. }))
     {
@@ -898,12 +898,18 @@ pub fn start_next(app: &mut StudioApp) {
         let mut options = super::settings::agent_options(app);
         // The Studio runs the agents in parallel; each one works alone.
         options.multi_agent &= parallel <= 1;
-        match agent::build_command(&ws, app.settings.agent_backend, &app.settings.agent_model, &app.settings.production_paths, &task, options) {
-            Ok(spec) => {
+        let said = super::chat::Said::Studio(format!("Recipe Builder asked the agent to {} ({}).", match &task {
+            AgentTask::Create { app: name, .. } => format!("write a new recipe for {name}"),
+            AgentTask::Update { .. } => "update this recipe".to_string(),
+            _ => "work on this recipe".to_string(),
+        }, b.items[idx].source));
+        match super::chat::prepare_turn(app, &task, said, options) {
+            Ok((spec, key)) => {
                 let before = Snapshot::take(&ws);
                 let verification = app.batch.verification.clone().and_then(|options| crate::workflow::task_id(&task)
-                    .map(|recipe_id| crate::workflow::Verification { recipe_id, options }));
+                    .map(|recipe_id| crate::workflow::Verification { recipe_id, options, only_if_changed: false }));
                 let job = app.start_job(spec, JobKind::Agent { before, batch_item: Some((batch_id, idx)), verification });
+                super::chat::bind(app, &key, job);
                 let it = &mut app.batch.batch.as_mut().unwrap().items[idx];
                 if job.is_some() {
                     it.status = ItemStatus::Running;
@@ -1271,7 +1277,6 @@ pub fn show_recipe(app: &mut StudioApp, ui: &mut Ui) {
         View::Editor => super::editor::show(app, ui),
         View::TestBench => super::testbench::show(app, ui),
         View::Icons => super::icons::show(app, ui),
-        View::Agent => super::agent::show(app, ui),
         _ => {}
     });
 }
@@ -2003,7 +2008,7 @@ fn detail(app: &mut StudioApp, ui: &mut Ui) {
             ui.end_row();
             if edit.action != ItemAction::Auto {
                 ui.label("Task");
-                ui.label(RichText::new(edit.action.label()).semibold()).on_hover_text("Started from the recipe's Agent tab; Run agent repeats it.");
+                ui.label(RichText::new(edit.action.label()).semibold()).on_hover_text("Started from the recipe's chat; Run agent repeats it.");
                 ui.end_row();
             }
             ui.label("Request");

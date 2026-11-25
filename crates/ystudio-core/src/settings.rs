@@ -54,7 +54,7 @@ pub struct Settings {
     pub diagnostic_logging: bool,
     /// Per installed plugin, by id. Kept when a plugin is uninstalled.
     pub plugins: BTreeMap<String, PluginPrefs>,
-    /// Prompts started from the Agent tab, newest first.
+    /// Prompts sent from the agent chat, newest first.
     pub agent_prompt_history: Vec<PromptRecord>,
     /// The optional "run on my tenant" validation (see `tenant`). Off by default.
     pub tenant: TenantSettings,
@@ -120,7 +120,7 @@ impl Default for TenantSettings {
     }
 }
 
-/// One prompt started from the Agent tab.
+/// One prompt sent from the agent chat.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct PromptRecord {

@@ -366,12 +366,8 @@ fn recipe_history(app: &mut StudioApp, ui: &mut Ui) {
             evidence += "\n\n--- transcript tail ---\n";
             evidence += &tail.into_iter().rev().collect::<Vec<_>>().join("\n");
         }
-        // The Agent tab works on the open recipe; if another has unsaved
-        // edits, the save prompt comes first and the user can ask again.
-        if app.open_recipe_by_id(&id) && app.recipe.as_ref().is_some_and(|r| r.id == id) {
-            app.agent.prepare_fix(&id, evidence);
-            app.view = View::Agent;
-        }
+        // The evidence waits in the recipe's conversation, ready to send as a Fix.
+        super::chat::attach_evidence(app, &id, evidence);
     }
     });
 }
