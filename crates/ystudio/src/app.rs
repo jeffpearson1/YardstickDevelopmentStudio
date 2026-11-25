@@ -1655,6 +1655,7 @@ impl StudioApp {
             if ui.selectable_label(self.console_open, console_label).clicked() {
                 self.console_open = !self.console_open;
             }
+            views::chat::status_dots(self, ui);
             views::chat::toggle(self, ui);
             crate::elevation::badge(self, ui);
             views::update::badge(self, ui);

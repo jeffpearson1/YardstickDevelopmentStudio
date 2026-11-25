@@ -364,7 +364,7 @@ pub fn run_options(app: &mut StudioApp, ui: &mut Ui, salt: &str, workflow: bool)
     let mut parts = vec![app.settings.agent_backend.label().to_string()];
     let model = app.settings.agent_model.trim();
     parts.push(if model.is_empty() { "CLI default".into() } else { model.to_string() });
-    if app.settings.agent_backend.supports_multi_agent() && app.settings.agent_multi {
+    if app.settings.agent_parallel > 1 {
         parts.push(format!("{} at once", app.settings.agent_parallel));
     }
     if workflow {
@@ -478,21 +478,21 @@ pub fn agent_picker(app: &mut StudioApp, ui: &mut Ui, salt: &str) {
             checkbox
                 .on_hover_text(
                     "For one recipe, a coordinating agent splits the work into parts (download source, switches, detection, icon) \
-                     and runs them as parallel subagents. In Recipe Builder, the Studio researches several apps at once instead, \
-                     and a test coordinator runs them through the harness one at a time (Windows installs one thing at a time). \
-                     Faster, but uses more AI credits.",
+                     and runs them as parallel subagents. It applies to chat turns, and to Recipe Builder when one agent works at \
+                     a time; with several agents at once, each works alone. Faster, but uses more AI credits.",
                 )
                 .changed()
         } else {
             checkbox.on_disabled_hover_text(format!("{} runs one agent, so there is nothing to coordinate.", backend.label()));
             false
         };
-        if multi && app.settings.agent_multi {
-            save |= ui
-                .add(egui::DragValue::new(&mut app.settings.agent_parallel).range(2..=8).suffix(" apps at once"))
-                .on_hover_text("How many apps Recipe Builder researches in parallel. Repairs share these agents; testing stays one app at a time.")
-                .changed();
-        }
+        save |= ui
+            .add(egui::DragValue::new(&mut app.settings.agent_parallel).range(1..=8).suffix(" agents at once"))
+            .on_hover_text(
+                "How many agents work at the same time. Chat conversations, Recipe Builder's apps and repairs share them; \
+                 more wait for a free one. Testing stays one app at a time, because Windows installs one thing at a time.",
+            )
+            .changed();
         if !backend.enforces_denied_commands() {
             ui.label(RichText::new("\u{E946}").color(theme::amber())).on_hover_text(format!(
                 "{} has a workspace sandbox (it can write only in the work folder) but no per-run list of commands to refuse, \

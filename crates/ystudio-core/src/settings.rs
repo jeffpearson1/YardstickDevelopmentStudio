@@ -45,7 +45,8 @@ pub struct Settings {
     pub agent_downloads: bool,
     /// Agents run as a coordinator with parallel subagents.
     pub agent_multi: bool,
-    /// In Multi-agent mode, how many apps Recipe Builder researches at once.
+    /// How many agents work at once: chat conversations, Recipe Builder's apps
+    /// and repairs share them.
     pub agent_parallel: u32,
     /// Publish puts up to this many new recipes in one pull request.
     pub publish_per_pr: u32,

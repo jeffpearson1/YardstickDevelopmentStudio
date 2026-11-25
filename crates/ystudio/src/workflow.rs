@@ -100,6 +100,17 @@ impl Contexts {
 struct TestJob {
     target: Target,
     attempt: u32,
+    /// Whether this recipe gets a live test. Consent covers the recipes it was
+    /// given for, so a recipe that joins a running coordinator brings its own.
+    live: bool,
+    /// Whether a recipe failure goes to a repair agent.
+    repair: bool,
+}
+
+impl TestJob {
+    fn new(target: Target, options: &Options, repair: bool) -> Self {
+        TestJob { target, attempt: 1, live: options.live && options.consent == Consent::Confirmed, repair }
+    }
 }
 
 /// The test coordinator. Test requests queue in arrival order and the harness
@@ -117,7 +128,6 @@ struct Run {
     /// Repairs waiting for a free agent (parallel mode), with their evidence.
     repair_waiting: VecDeque<(TestJob, String)>,
     options: Options,
-    repair: bool,
     resume_batch: bool,
     /// How many agents may run at once (research and repairs); 1 is sequential.
     parallel: usize,
@@ -134,7 +144,7 @@ struct Run {
 
 impl Run {
     fn can_repair(&self, job: &TestJob, blocker: bool) -> bool {
-        !blocker && self.repair && !self.cancelled && job.attempt < self.options.attempts
+        !blocker && job.repair && !self.cancelled && job.attempt < self.options.attempts
     }
 
     fn reset_step(&mut self) {
@@ -202,11 +212,27 @@ pub fn busy(app: &StudioApp) -> bool {
 }
 
 pub fn request(app: &mut StudioApp, request: Request) {
-    if busy(app) || !app.batch.queue.is_empty() || !app.writable() {
+    // Every request joins what is already running: agents share the slots and
+    // the test coordinator takes new recipes into its queue. Only work that must
+    // run alone, another open consent dialog, or a working list that is still
+    // being authored refuses it.
+    let blocked = exclusive_busy(app)
+        || app.workflow.request.is_some()
+        || (matches!(request, Request::BatchAuthor(_)) && !app.batch.queue.is_empty());
+    if blocked || !app.writable() {
         app.error("Finish the active agent/test run and use a writable development workspace first.");
         return;
     }
-    if app.recipe.as_ref().is_some_and(|r| r.dirty()) {
+    let ids: Vec<String> = match &request {
+        Request::Agent(task) => task.recipe_id().into_iter().collect(),
+        Request::BatchTests(targets) => targets.iter().map(|t| t.id.clone()).collect(),
+        _ => Vec::new(),
+    };
+    // Unsaved edits block checks of that recipe; a list run checks whatever its
+    // items name, so any unsaved recipe blocks it.
+    let list_run = !matches!(request, Request::Agent(_) | Request::BatchTests(_));
+    let dirty = app.recipe.as_ref().filter(|r| r.dirty());
+    if dirty.is_some_and(|r| list_run || ids.iter().any(|id| id.eq_ignore_ascii_case(&r.id))) {
         app.error("Save or discard the open recipe's edits before starting automatic checks.");
         return;
     }
@@ -354,7 +380,17 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
         match request {
             Request::Agent(task) => crate::views::agent::AgentState::start(app, task, Some(options)),
             Request::BatchAuthor(indices) => crate::views::batch::start_authoring(app, indices, options),
+            Request::BatchTests(targets) if app.workflow.run.is_some() => {
+                for target in targets {
+                    enqueue(app, target, options.clone(), false, false);
+                }
+            }
             Request::BatchTests(targets) => start(app, targets, options, false, false),
+            Request::BatchRepair(targets) if app.workflow.run.is_some() => {
+                for target in targets {
+                    enqueue(app, target, options.clone(), true, false);
+                }
+            }
             Request::BatchRepair(targets) => start(app, targets, options, true, false),
         }
     }
@@ -382,22 +418,29 @@ fn copy_shipped_to_development(app: &mut StudioApp, targets: &[Target]) -> anyho
     Ok(())
 }
 
-/// How many agents may work at once: Multi-agent mode researches several apps
-/// in parallel; otherwise one.
+/// How many agents may work at once (Settings' *Agents at once*): chat
+/// conversations, Recipe Builder's apps and repairs share these slots.
 pub fn parallel_agents(app: &StudioApp) -> usize {
-    if app.settings.agent_multi && app.settings.agent_backend.supports_multi_agent() {
-        app.settings.agent_parallel.clamp(1, 8) as usize
-    } else {
-        1
-    }
+    app.settings.agent_parallel.clamp(1, 8) as usize
 }
 
-/// Recipe Builder authoring agents and repair agents running now.
+/// Agents running now in the shared slots: conversations' turns, Recipe
+/// Builder's authoring agents, repairs and request-list extraction.
 pub fn agents_running(app: &StudioApp) -> usize {
     app.jobs
         .iter()
-        .filter(|j| j.proc.is_running() && matches!(j.kind, JobKind::Agent { batch_item: Some(_), .. } | JobKind::WorkflowRepair { .. }))
+        .filter(|j| j.proc.is_running() && matches!(j.kind, JobKind::Agent { .. } | JobKind::WorkflowRepair { .. } | JobKind::BatchExtract { .. }))
         .count()
+}
+
+/// Work that must run alone: nothing else may start beside it (tenant runs, the
+/// Test tab's own checks and live tests, a plugin's local install).
+pub fn exclusive_busy(app: &StudioApp) -> bool {
+    app.jobs.iter().any(|j| {
+        j.proc.is_running()
+            && matches!(&j.kind, JobKind::Harness { .. } | JobKind::TenantCheck { .. } | JobKind::TenantRun { .. } | JobKind::TenantRemove { .. }
+                | JobKind::PluginStep { risk: ystudio_core::plugin::Risk::LocalInstall, .. })
+    }) || !app.bench.queue.is_empty() || app.bench.live_modal
 }
 
 pub fn start(app: &mut StudioApp, targets: Vec<Target>, options: Options, repair: bool, resume_batch: bool) {
@@ -414,10 +457,10 @@ pub fn start(app: &mut StudioApp, targets: Vec<Target>, options: Options, repair
         return;
     }
     crate::views::batch::checks_started(app, &targets);
-    let queue: VecDeque<_> = targets.into_iter().map(|target| TestJob { target, attempt: 1 }).collect();
+    let queue: VecDeque<_> = targets.into_iter().map(|target| TestJob::new(target, &options, repair)).collect();
     let parallel = parallel_agents(app);
     app.workflow.run = Some(Run {
-        root, queue, current: None, repairing: Vec::new(), repair_waiting: VecDeque::new(), options, repair, resume_batch, parallel,
+        root, queue, current: None, repairing: Vec::new(), repair_waiting: VecDeque::new(), options, resume_batch, parallel,
         step: 0, stopped: false, cancelled: false, summary_dir: None, warned: false, elevated: None, waiting_elevation: false,
     });
     app.workflow.advance_pending = false;
@@ -438,13 +481,15 @@ pub fn enqueue(app: &mut StudioApp, target: Target, options: Options, repair: bo
     }
     crate::views::batch::checks_started(app, std::slice::from_ref(&target));
     let run = app.workflow.run.as_mut().unwrap();
-    run.queue.push_back(TestJob { target, attempt: 1 });
+    run.queue.push_back(TestJob::new(target, &options, repair));
     if run.current.is_none() && !run.waiting_elevation {
         advance(app);
     }
 }
 
 pub fn poll(app: &mut StudioApp) {
+    // Repairs waiting for an agent start as slots free up, whoever held them.
+    start_waiting_repairs(app);
     let answered = app.workflow.run.as_ref().is_some_and(|r| r.waiting_elevation) && !crate::elevation::waiting(app);
     if std::mem::take(&mut app.workflow.advance_pending) || answered {
         if let Some(run) = &mut app.workflow.run {
@@ -493,9 +538,9 @@ fn advance(app: &mut StudioApp) {
         }
         let run = app.workflow.run.as_ref().unwrap();
         let job = run.current.as_ref().unwrap();
-        let count = if run.options.live { Step::ALL.len() } else { Step::ALL.len() - 1 };
+        let count = if job.live { Step::ALL.len() } else { Step::ALL.len() - 1 };
         if run.step == count {
-            let note = if !run.options.live { "Safe checks passed; live test still required" }
+            let note = if !job.live { "Safe checks passed; live test still required" }
                 else if run.warned { "Validated with warnings; review harness evidence" } else { "Validated" };
             complete_current(app, true, note.into());
             continue;
@@ -506,8 +551,8 @@ fn advance(app: &mut StudioApp) {
         let waiting = run.queue.len();
         let queued = if waiting > 0 { format!(" · {waiting} waiting to test") } else { String::new() };
         app.workflow.message = format!("{}: {} (attempt {attempt}/{}){queued}", id, step.title(), run.options.attempts);
-        let consent = if step == Step::Live { run.options.consent } else { Consent::None };
-        let Some(path) = recipe_path(app, &id, run.repair) else { return };
+        let consent = if step == Step::Live && job.live { Consent::Confirmed } else { Consent::None };
+        let Some(path) = recipe_path(app, &id, job.repair) else { return };
         if !ystudio_core::recipe::is_valid_id(&id) || !path.is_file() {
             complete_current(app, false, format!("Recipe {id} is missing; create its Development copy first."));
             continue;
@@ -800,7 +845,7 @@ fn record_check(app: &mut StudioApp, job: &TestJob, passed: bool, note: String, 
         Some(false) => ", live test unelevated",
         None => "",
     };
-    let live = passed && app.workflow.run.as_ref().is_some_and(|r| r.options.live);
+    let live = passed && job.live;
     let check = BatchCheck {
         recipe: job.target.id.clone(), passed, note: format!("{note} ({} test attempt(s){context})", job.attempt),
         timestamp: ystudio_core::intake::timestamp(), summary_dir, live,
@@ -940,10 +985,10 @@ pub(crate) mod tests {
 
     #[test]
     fn five_attempts_allow_exactly_four_repairs_and_never_repair_blockers() {
-        let mut job = TestJob { target: Target { id: "test".into(), items: Vec::new() }, attempt: 1 };
+        let mut job = TestJob { target: Target { id: "test".into(), items: Vec::new() }, attempt: 1, live: false, repair: true };
         let mut run = Run {
             root: PathBuf::new(), queue: VecDeque::new(), current: Some(job.clone()), repairing: Vec::new(), repair_waiting: VecDeque::new(),
-            options: Options::default(), repair: true, resume_batch: false, parallel: 1, step: 0,
+            options: Options::default(), resume_batch: false, parallel: 1, step: 0,
             stopped: false, cancelled: false, summary_dir: None, warned: false, elevated: None, waiting_elevation: false,
         };
         for expected in 1..=5 {
@@ -956,7 +1001,7 @@ pub(crate) mod tests {
         run.cancelled = true;
         assert!(!run.can_repair(&job, false));
         run.cancelled = false;
-        run.repair = false;
+        job.repair = false;
         assert!(!run.can_repair(&job, false));
     }
 
@@ -1241,6 +1286,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
     #[test]
     fn sequential_mode_waits_for_the_repair_before_testing_the_next_app() {
         let (_dir, mut app) = fake_app();
+        app.settings.agent_parallel = 1;
         assert_eq!(parallel_agents(&app), 1);
         app.workflow.fake_repairs = Some(Vec::new());
         let targets = vec![Target { id: "broken".into(), items: Vec::new() }, Target { id: "app".into(), items: Vec::new() }];
@@ -1257,16 +1303,33 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 
     #[test]
-    fn only_backends_with_multi_agent_support_run_in_parallel() {
+    fn agents_at_once_applies_to_every_backend_and_is_capped() {
         let (_dir, mut app) = fake_app();
-        app.settings.agent_multi = true;
+        assert_eq!(parallel_agents(&app), 3, "three at once by default");
         app.settings.agent_parallel = 4;
         app.settings.agent_backend = ystudio_core::agent::AgentBackend::Codex;
-        assert_eq!(parallel_agents(&app), 1);
-        app.settings.agent_backend = ystudio_core::agent::AgentBackend::CopilotCli;
-        assert_eq!(parallel_agents(&app), 4);
+        assert_eq!(parallel_agents(&app), 4, "separate Codex processes run side by side");
         app.settings.agent_parallel = 50;
         assert_eq!(parallel_agents(&app), 8);
+        app.settings.agent_parallel = 0;
+        assert_eq!(parallel_agents(&app), 1);
+    }
+
+    /// A recipe that joins a running coordinator gets a live test only with its
+    /// own consent, never with the consent given for the run's other recipes.
+    #[test]
+    fn a_joining_recipe_brings_its_own_live_consent() {
+        let (_dir, mut app) = fake_app();
+        app.workflow.fake_repairs = Some(Vec::new());
+        let consented = Options { live: true, consent: Consent::Confirmed, attempts: 2 };
+        start(&mut app, vec![Target { id: "broken".into(), items: Vec::new() }], consented.clone(), true, false);
+        assert!(app.workflow.run.is_some());
+        enqueue(&mut app, Target { id: "app".into(), items: Vec::new() }, Options { live: false, ..consented.clone() }, true, false);
+        enqueue(&mut app, Target { id: "user".into(), items: Vec::new() }, Options { live: true, consent: Consent::None, attempts: 2 }, false, false);
+        let run = app.workflow.run.as_ref().unwrap();
+        let joined: Vec<(&str, bool, bool)> = run.queue.iter().map(|j| (j.target.id.as_str(), j.live, j.repair)).collect();
+        assert_eq!(joined, [("app", false, true), ("user", false, false)]);
+        assert!(testing(&app, "APP") && !testing(&app, "present"));
     }
 
     #[test]
@@ -1401,9 +1464,9 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         app.workflow.request = None;
         app.workflow.run = Some(Run {
             root: app.ws.as_ref().unwrap().root.clone(), queue: VecDeque::new(),
-            current: Some(TestJob { target: Target { id: "app".into(), items: Vec::new() }, attempt: 1 }),
+            current: Some(TestJob { target: Target { id: "app".into(), items: Vec::new() }, attempt: 1, live: true, repair: false }),
             repairing: Vec::new(), repair_waiting: VecDeque::new(), parallel: 1,
-            options: Options::default(), repair: false, resume_batch: false, step: 5,
+            options: Options::default(), resume_batch: false, step: 5,
             stopped: false, cancelled: false, summary_dir: None, warned: false, elevated: None, waiting_elevation: true,
         });
         app.workflow.message = "app: waiting for UAC approval to run the system-context live test".into();
