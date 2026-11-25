@@ -326,7 +326,8 @@ mod tests {
         assert!(err.contains("YardstickLog.psm1"), "{err}");
     }
 
-    /// Runs the embedded script with the real parser against `ylog/fixture.log`.
+    /// Runs the embedded script with the real parser against `ylog/fixture-ylog.txt`
+    /// (a `.log` name would be git-ignored).
     /// Needs pwsh and a Yardstick clone: set YSTUDIO_YARDSTICK to its folder
     /// (C:\Intune\YardstickDev is tried by default).
     #[test]
@@ -340,7 +341,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("Modules")).unwrap();
         std::fs::copy(yardstick.join(MODULE), d.path().join(MODULE)).unwrap();
         let ws = Workspace::open(d.path(), &[], &[]).unwrap();
-        let log = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"src\ylog\fixture.log");
+        let log = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"src\ylog\fixture-ylog.txt");
         for (run, expect_failed) in [(None, vec!["notepadplusplus", "vendorsite", "uploader"]), (Some(0), vec!["hxd"])] {
             let parse = parse_spec(&ws, &pwsh, &log, run, &d.path().join("ylog")).unwrap();
             crate::process::run_capture(&parse.spec).unwrap();

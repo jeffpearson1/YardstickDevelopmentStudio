@@ -1,0 +1,28 @@
+#######################################################
+LOGGING STARTED AT 11/24/2026 08:00:01
+#######################################################
+11/24/2026 08:00:01 - Yardstick 1.2.0, PowerShell 7.7.0.
+11/24/2026 08:00:05 - Processing 2 recipe(s).
+11/24/2026 08:00:06 - Starting update for 7zip...
+11/24/2026 08:00:07 - [7zip] Retrieving all versions of application with display name: 7-Zip
+11/24/2026 08:00:08 - [7zip] Done: 7-Zip 26.00 (Updated).
+11/24/2026 08:00:09 - Starting update for hxd...
+11/24/2026 08:00:10 - [hxd] ERROR: Pre-Download Script failed: Response status code does not indicate success: 502 (Bad Gateway). The page is temporarily unavailable
+11/24/2026 08:00:10 - [hxd] Tracked failed application: hxd - Response status code does not indicate success: 502 (Bad Gateway).
+#######################################################
+LOGGING STARTED AT 11/25/2026 08:00:06
+#######################################################
+11/25/2026 08:00:06 - Yardstick 1.2.0, PowerShell 7.7.0.
+11/25/2026 08:00:19 - Processing 4 recipe(s).
+11/25/2026 08:00:19 - Starting update for notepadplusplus...
+11/25/2026 08:00:20 - [notepadplusplus] Retrieving all versions of application with display name: Notepad++
+11/25/2026 08:00:20 - [notepadplusplus] Checking if Notepad++ v8.9 is a new version...
+11/25/2026 08:00:21 - [notepadplusplus] ERROR: Version Validation failed: Version contains invalid characters: 'v8.9'
+11/25/2026 08:00:22 - Starting update for vendorsite...
+11/25/2026 08:00:23 - [vendorsite] ERROR: Download failed: Error downloading file: Response status code does not indicate success: 503 (Service Unavailable).
+11/25/2026 08:00:24 - Starting update for uploader...
+11/25/2026 08:00:25 - [uploader] Retrieving all versions of application with display name: Uploader
+11/25/2026 08:00:25 - [uploader] ERROR: Intune Upload failed: Failed to upload application to Intune: Response status code does not indicate success: 401 (Unauthorized).
+11/25/2026 08:00:26 - Starting update for gimp...
+11/25/2026 08:00:27 - [gimp] Retrieving all versions of application with display name: GIMP
+11/25/2026 08:00:27 - [gimp] Done: GIMP 3.0.4 (Updated).
