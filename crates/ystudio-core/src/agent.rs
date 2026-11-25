@@ -213,6 +213,32 @@ impl AgentTask {
 /// The line an agent ends with when a command it needed was not approved.
 pub const NEEDS_APPROVAL: &str = "STUDIO-NEEDS-APPROVAL:";
 
+/// The line an agent ends with when it needs the user to decide something.
+pub const QUESTION: &str = "STUDIO-QUESTION:";
+
+/// The question an agent ended its turn with, if any.
+pub fn question(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        line.trim().trim_start_matches(['*', '`']).strip_prefix(QUESTION)
+            .map(|q| q.trim().trim_end_matches(['*', '`']).trim().to_string())
+            .filter(|q| !q.is_empty())
+    })
+}
+
+/// How a run relates to the agent CLI's own saved conversations.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionArg {
+    /// A one-off run that nothing resumes (Codex keeps no session file).
+    #[default]
+    None,
+    /// Start a conversation that can be resumed. Copilot CLI and Claude Code take
+    /// the id the Studio chose; Codex picks its own, read back with
+    /// [`crate::chat::codex_session_id`], so `id` is ignored there.
+    New(String),
+    /// Continue an earlier conversation with the next message.
+    Resume(String),
+}
+
 /// How an agent run works, chosen by the user before it starts. The agent
 /// CLI runs headless, so it cannot ask; anything it would ask about is denied
 /// unless approved here.
@@ -298,7 +324,9 @@ pub fn guardrails(ws: &Workspace, production_paths: &[PathBuf]) -> String {
             Report the recipe as \"ready for live test\", never as validated.\n\
          4. Never execute a downloaded installer to see what it does; analyse it statically.\n\
          5. Never put scopeTags or other tenant-specific values in a recipe.\n\
-         6. You cannot ask the user questions. Make reasonable, clearly stated assumptions.\n\n\
+         6. Work without asking the user: make reasonable, clearly stated assumptions. Only when you cannot go on \
+            without a decision only the user can make (which licensed edition, say), stop, finish your report, and \
+            end it with one line `{QUESTION} <your question>`. The user's answer arrives as your next message.\n\n\
          7. Prefer an authoritative internet download: the vendor's website/CDN/API or its official release repository. \
             Follow redirects and use the existing Yardstick download helpers. A software dropbox, shared-drive link, \
             or `manualDownload: true` is a LAST RESORT, not the default, even when a request contains a shared link. \
@@ -458,18 +486,39 @@ pub fn build_command(
     task: &AgentTask,
     options: AgentOptions,
 ) -> Result<ProcessSpec> {
+    let prompt = full_prompt(ws, production_paths, task, options_for(backend, options));
+    session_command(ws, backend, model, task, options, &prompt, &SessionArg::None)
+}
+
+/// [`build_command`] with the prompt written by the caller and a session to
+/// start or resume, for a conversation (see `chat`). A resumed session already
+/// holds the guardrails, so its prompt is just the next message; the tool
+/// permissions and denials are given again on every run either way.
+pub fn session_command(
+    ws: &Workspace,
+    backend: AgentBackend,
+    model: &str,
+    task: &AgentTask,
+    options: AgentOptions,
+    prompt: &str,
+    session: &SessionArg,
+) -> Result<ProcessSpec> {
     ws.ensure_writable("run a coding agent")?;
     if !ws.has_skill() {
         bail!("This Yardstick folder has no .claude\\skills\\yardstick-recipes\\SKILL.md; update it from GitHub first.");
     }
     let options = options_for(backend, options);
-    let prompt = full_prompt(ws, production_paths, task, options);
+    let prompt = prompt.to_string();
     let root = ws.root.to_string_lossy().into_owned();
     let mut spec = backend.spec(task.title(), &ws.root)?;
     match backend {
         AgentBackend::CopilotCli => {
             let usage = crate::usage::Pending::new(task.kind(), task.recipe_id(), backend.label(), options.multi_agent);
             spec = spec.args(copilot_args(&prompt, &root, task.writes(), options, &[]));
+            if let SessionArg::New(id) | SessionArg::Resume(id) = session {
+                // Copilot CLI's --session-id resumes an existing session or names a new one.
+                spec = spec.args(["--session-id", id]);
+            }
             spec = spec.arg("--usage-output-file").arg(usage.file.to_string_lossy());
             spec.usage = Some(usage);
         }
@@ -486,8 +535,20 @@ pub fn build_command(
             let denied: Vec<String> = DENIED_COMMANDS.iter().map(|c| format!("Bash({c}:*)")).collect();
             spec = claude_stream(spec).args(["-p", &prompt, "--add-dir", &root, "--permission-mode", "acceptEdits", "--allowedTools", &allowed]);
             spec = spec.arg("--disallowedTools").arg(denied.join(" "));
+            match session {
+                SessionArg::New(id) => spec = spec.args(["--session-id", id]),
+                SessionArg::Resume(id) => spec = spec.args(["--resume", id]),
+                SessionArg::None => {}
+            }
         }
-        AgentBackend::Codex => spec = spec.args(codex_args(&prompt, &root, task.writes(), model, options)).stderr_is_progress(),
+        AgentBackend::Codex => {
+            let args = match session {
+                SessionArg::Resume(id) => codex_resume_args(&prompt, id, task.writes(), model, options),
+                SessionArg::New(_) => codex_args_keeping(&prompt, &root, task.writes(), model, options, true),
+                SessionArg::None => codex_args(&prompt, &root, task.writes(), model, options),
+            };
+            spec = spec.args(args).stderr_is_progress();
+        }
     }
     if !model.trim().is_empty() && backend != AgentBackend::Codex {
         spec = spec.args(["--model", model.trim()]);
@@ -499,7 +560,7 @@ pub fn build_command(
 }
 
 /// Options as the backend can honour them.
-fn options_for(backend: AgentBackend, options: AgentOptions) -> AgentOptions {
+pub(crate) fn options_for(backend: AgentBackend, options: AgentOptions) -> AgentOptions {
     AgentOptions { multi_agent: options.multi_agent && backend.supports_multi_agent(), ..options }
 }
 
@@ -576,23 +637,51 @@ pub fn build_extract_command(backend: AgentBackend, model: &str, batch_dir: &Pat
 /// writes. Codex has no per-run command deny list, so the prompt's rules stand in for
 /// `DENIED_COMMANDS`.
 fn codex_args(prompt: &str, cwd: &str, writes: bool, model: &str, options: AgentOptions) -> Vec<String> {
-    let sandbox = if !writes {
+    codex_args_keeping(prompt, cwd, writes, model, options, false)
+}
+
+fn codex_sandbox(writes: bool, options: AgentOptions) -> &'static str {
+    if !writes {
         "read-only"
     } else if options.downloads {
         "danger-full-access"
     } else {
         "workspace-write"
-    };
+    }
+}
+
+/// The settings every Codex run gets, new or resumed.
+fn codex_config() -> [String; 6] {
+    ["-c".into(), "approval_policy=\"never\"".into(), "-c".into(), "web_search=\"live\"".into(), "-c".into(), "sandbox_workspace_write.network_access=true".into()]
+}
+
+/// [`codex_args`]; `keep_session` saves Codex's session so a conversation can resume it.
+fn codex_args_keeping(prompt: &str, cwd: &str, writes: bool, model: &str, options: AgentOptions, keep_session: bool) -> Vec<String> {
+    let sandbox = codex_sandbox(writes, options);
     let mut args: Vec<String> = ["exec", "--skip-git-repo-check", "--color", "never", "-C", cwd, "-s", sandbox].map(String::from).to_vec();
-    args.extend(["-c".into(), "approval_policy=\"never\"".into(), "-c".into(), "web_search=\"live\"".into(), "-c".into(), "sandbox_workspace_write.network_access=true".into()]);
-    if !options.diagnostics {
-        // With diagnostics on, Codex's own session log is kept.
+    args.extend(codex_config());
+    if !options.diagnostics && !keep_session {
+        // With diagnostics on (or a conversation to resume), Codex's own session log is kept.
         args.push("--ephemeral".into());
     }
     if !model.trim().is_empty() {
         args.extend(["-m".into(), model.trim().to_string()]);
     }
     args.push(prompt.to_string());
+    args
+}
+
+/// `codex exec resume`: the next message in a saved Codex session. Resume takes no
+/// `-s`/`-C`, so the sandbox is set through its config key and the working folder is
+/// the process's own (the workspace root).
+fn codex_resume_args(prompt: &str, session: &str, writes: bool, model: &str, options: AgentOptions) -> Vec<String> {
+    let mut args: Vec<String> = ["exec", "resume", "--skip-git-repo-check"].map(String::from).to_vec();
+    args.extend(["-c".into(), format!("sandbox_mode=\"{}\"", codex_sandbox(writes, options))]);
+    args.extend(codex_config());
+    if !model.trim().is_empty() {
+        args.extend(["-m".into(), model.trim().to_string()]);
+    }
+    args.extend([session.to_string(), prompt.to_string()]);
     args
 }
 
@@ -1182,6 +1271,48 @@ mod tests {
         assert!(read.windows(2).any(|w| w == ["-s", "read-only"]) && !read.contains(&"-m".to_string()));
         let kept = codex_args("P", r"C:\ws", true, "", AgentOptions { diagnostics: true, ..Default::default() });
         assert!(!kept.contains(&"--ephemeral".to_string()), "diagnostics keeps Codex's own session log");
+    }
+
+    #[test]
+    fn codex_conversations_keep_and_resume_their_session() {
+        let new = codex_args_keeping("P", r"C:\ws", true, "", AgentOptions::default(), true);
+        assert!(!new.contains(&"--ephemeral".to_string()), "a conversation's first turn must be resumable");
+        let resume = codex_resume_args("NEXT", "0199-abc", true, " gpt-x ", AgentOptions { downloads: true, ..Default::default() });
+        assert_eq!(&resume[..2], ["exec", "resume"]);
+        assert!(resume.contains(&"sandbox_mode=\"danger-full-access\"".to_string()));
+        assert!(resume.contains(&"approval_policy=\"never\"".to_string()));
+        assert!(resume.windows(2).any(|w| w == ["-m", "gpt-x"]));
+        assert_eq!(&resume[resume.len() - 2..], ["0199-abc", "NEXT"], "the session id, then the message, come last");
+        assert!(!resume.contains(&"-s".to_string()) && !resume.contains(&"-C".to_string()), "resume takes neither");
+        let review = codex_resume_args("N", "id", false, "", AgentOptions { downloads: true, ..Default::default() });
+        assert!(review.contains(&"sandbox_mode=\"read-only\"".to_string()));
+    }
+
+    #[test]
+    fn reads_the_question_an_agent_ends_with() {
+        assert_eq!(question("Report.\n**STUDIO-QUESTION: Which edition?**").as_deref(), Some("Which edition?"));
+        assert_eq!(question("STUDIO-QUESTION:   "), None);
+        assert_eq!(question("No question here."), None);
+        let (_d, ws) = dev_ws();
+        assert!(guardrails(&ws, &[]).contains("STUDIO-QUESTION:"), "the agent is told how to ask");
+    }
+
+    #[test]
+    fn copilot_and_claude_runs_name_or_resume_their_session() {
+        let (_d, ws) = dev_ws();
+        let task = AgentTask::Review { id: "app".into() };
+        for backend in [AgentBackend::CopilotCli, AgentBackend::ClaudeCode] {
+            if backend.locate().is_none() {
+                continue;
+            }
+            let new = session_command(&ws, backend, "", &task, AgentOptions::default(), "P", &SessionArg::New("u-1".into())).unwrap();
+            assert!(new.args.windows(2).any(|w| w == ["--session-id", "u-1"]), "{backend:?}: {:?}", new.args);
+            let resume = session_command(&ws, backend, "", &task, AgentOptions::default(), "P", &SessionArg::Resume("u-1".into())).unwrap();
+            let flag = if backend == AgentBackend::ClaudeCode { "--resume" } else { "--session-id" };
+            assert!(resume.args.windows(2).any(|w| w == [flag, "u-1"]), "{backend:?}: {:?}", resume.args);
+            let none = session_command(&ws, backend, "", &task, AgentOptions::default(), "P", &SessionArg::None).unwrap();
+            assert!(!none.args.iter().any(|a| a == "--session-id" || a == "--resume"));
+        }
     }
 
     #[test]

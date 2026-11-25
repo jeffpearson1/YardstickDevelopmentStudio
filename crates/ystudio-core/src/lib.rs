@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod agent_stream;
+pub mod chat;
 pub mod diagnostics;
 pub mod elevation;
 pub mod fields;
