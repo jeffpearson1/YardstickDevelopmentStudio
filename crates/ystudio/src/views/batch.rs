@@ -17,7 +17,7 @@ use crate::app::{JobKind, StudioApp, View, job_log};
 use crate::theme::{self, FluentText as _};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum AddAction { Existing, #[default] New, Import, Paste }
+enum AddAction { Existing, #[default] New, Import, Paste, Log }
 
 #[derive(Clone)]
 enum RemoveScope {
@@ -88,6 +88,54 @@ pub fn add_existing_recipe(app: &mut StudioApp, id: &str) {
         .map(|r| r.meta.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
     append_items(app, vec![BatchItem { app: name, existing_recipe: id.to_string(), request: RequestKind::Existing, ..Default::default() }]);
     app.notify(format!("Added {id} to Recipe Builder."));
+}
+
+/// Adds recipes a Yardstick run failed as Fix items carrying their log lines. A
+/// recipe already in the list takes the new evidence and becomes a Fix. Returns
+/// a test target per recipe, linked to its item.
+pub fn add_log_failures(app: &mut StudioApp, items: Vec<BatchItem>) -> Vec<crate::workflow::Target> {
+    if app.batch.batch.is_none() {
+        app.batch.batch = Some(Batch::from_items("yardstick log", Vec::new()));
+    }
+    let ids: Vec<String> = items.iter().map(|i| i.existing_recipe.clone()).collect();
+    let mut fresh = Vec::new();
+    let mut changed = false;
+    let batch = app.batch.batch.as_mut().unwrap();
+    for item in items {
+        let key = item_key(&item);
+        match batch.items.iter_mut().find(|it| item_key(it).eq_ignore_ascii_case(&key)) {
+            Some(existing) => {
+                existing.evidence = item.evidence;
+                existing.action = ItemAction::Fix;
+                existing.include = true;
+                changed = true;
+            }
+            None => fresh.push(item),
+        }
+    }
+    if changed {
+        app.batch.dirty = true;
+        save(app);
+    }
+    append_items(app, fresh);
+    let Some(b) = &app.batch.batch else { return Vec::new() };
+    ids.into_iter().map(|id| {
+        let items = b.items.iter().enumerate().filter(|(_, it)| item_key(it).eq_ignore_ascii_case(&id)).map(|(n, _)| (b.id.clone(), n)).collect();
+        crate::workflow::Target { id, items }
+    }).collect()
+}
+
+/// The production-log evidence of the open list's items for a test target, for
+/// its repair agent (empty when they carry none).
+pub fn log_evidence(app: &StudioApp, items: &[(String, usize)]) -> String {
+    let Some(b) = &app.batch.batch else { return String::new() };
+    items.iter()
+        .filter(|(batch_id, _)| *batch_id == b.id)
+        .filter_map(|(_, n)| b.items.get(*n))
+        .filter(|it| it.source.starts_with("YLog") && !it.evidence.trim().is_empty())
+        .map(|it| it.evidence.trim().to_string())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn append_items(app: &mut StudioApp, items: Vec<BatchItem>) -> Vec<usize> {
@@ -1421,6 +1469,8 @@ fn working_list(app: &mut StudioApp, ui: &mut Ui) {
             ui.separator();
             if ui.button("Import request list…").clicked() { action = Some(AddAction::Import); ui.close(); }
             if ui.button("Paste request list…").clicked() { action = Some(AddAction::Paste); ui.close(); }
+            ui.separator();
+            if ui.button("Import Yardstick log…").on_hover_text("Find the recipes a Yardstick run failed (YLog.log), then check and repair them").clicked() { action = Some(AddAction::Log); ui.close(); }
         }).response.on_hover_text("Choose what to add");
         if ui.add_enabled(!busy && !app.batch.selected_items.is_empty(), egui::Button::new("\u{E738}"))
             .on_hover_text("Remove selected recipes from this list").clicked()
@@ -1436,6 +1486,7 @@ fn working_list(app: &mut StudioApp, ui: &mut Ui) {
             AddAction::New => show_new_recipe(app),
             AddAction::Import => if let Some(path) = rfd::FileDialog::new().add_filter("Request lists", intake::EXTENSIONS).add_filter("All files", &["*"]).pick_file() { open_file(app, &path); },
             AddAction::Paste => app.batch.paste = Some(String::new()),
+            AddAction::Log => super::ylog::choose(app),
         }
     }
 }

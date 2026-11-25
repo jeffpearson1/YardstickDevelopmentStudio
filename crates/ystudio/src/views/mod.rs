@@ -18,6 +18,7 @@ pub mod tenant;
 pub mod testbench;
 pub mod tools;
 pub mod update;
+pub mod ylog;
 pub mod usage;
 
 use eframe::egui::{self, RichText, Ui};

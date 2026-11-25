@@ -49,6 +49,7 @@ yardstick-studio.exe
     ├─ results.rs        parses _install-tests/<ts>/summary.json into verdicts and phases
     ├─ agent.rs          prompt (guardrails + task), CLI command and model list for Copilot CLI / Claude Code / Codex
     ├─ chat.rs           conversations: one per recipe, turns in the CLI's own saved session, status, saved threads
+    ├─ ylog.rs           reading a Yardstick log (YLog.log) with Yardstick's own parser; failures, their kind, evidence
     ├─ intake.rs         request-list readers, quick-scan extraction, recipe matching, Batch persistence
     ├─ icons.rs          multi-source icon search, scoring, dedupe, image clean-up
     ├─ process.rs        child processes with streamed stdout/stderr, cancel (taskkill /T), PATH reload from the registry
@@ -320,6 +321,33 @@ Both extraction and authoring prompts prefer authoritative vendor internet downl
 Shared-media links are preserved as fallback context, not used as the vendor start page.
 `manualDownload: true` is appropriate only when legitimate unattended vendor downloads are
 unavailable, with the reason and attempted sources documented by the agent.
+
+### Importing a Yardstick log (`ylog.rs`)
+
+Recipe Builder's add menu has *Import Yardstick log…* (the file dialog starts in the production
+folder when it has a `YLog.log`, since that is where Yardstick runs for real; the log is only read).
+The Studio never parses the log itself: an embedded script (`ylog/parse.ps1`, run with `-File` and its
+paths in a JSON input) loads the workspace's own `Modules\YardstickLog.psm1`, the module that also
+writes the log, and returns every run's start, and for the chosen run (the latest by default) each
+recipe's outcome, failure stage and message, and its own log lines (the last 150, each cut to 1000
+characters). A Yardstick without that module is refused with a message.
+
+The dialog lists the run's failures with their stage and what they look like (`ylog::classify`):
+*Recipe problem* (ticked), *Likely transient* (server errors, rate limits, timeouts) or *Environment*
+(Intune, credentials, the network, this machine), both unticked. A recipe that is not in the workspace
+cannot be ticked. *Add N and check all* adds the ticked recipes as Fix items (source `YLog <date>`,
+their stage, error and log lines as evidence), notes the failure in each recipe's conversation, and
+asks for a *Repair with agent* run: each recipe is tested first (shipped ones copied to
+`Recipes\Development`), a recipe that passes is left alone, and failures go to repair agents, whose
+evidence also carries the production failure (`batch::log_evidence`). *Add to list* only adds them; a
+Fix sent from the chat then carries the same lines.
+
+**A command-line front end (to do).** The import, the conversations and the agent scheduling are all
+meant to be driven from a future `yds` command line as well as the window: `ylog` (parse command,
+report, classification, evidence) and `chat` (threads, sessions, outcomes, the saved files) are
+already headless in `ystudio-core`; the test coordinator and agent slots still live in the GUI crate
+(`workflow.rs`) and move to the core when the CLI is written. Files the two could share (conversations,
+working lists) are written through a temporary file; a lock for concurrent writers comes with the CLI.
 
 ### Icon engine (`icons.rs`)
 
