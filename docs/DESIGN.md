@@ -48,6 +48,7 @@ yardstick-studio.exe
     │                    records, work items, hash-bound approvals, step runs (pwsh -File with input/result JSON)
     ├─ results.rs        parses _install-tests/<ts>/summary.json into verdicts and phases
     ├─ agent.rs          prompt (guardrails + task), CLI command and model list for Copilot CLI / Claude Code / Codex
+    ├─ chat.rs           conversations: one per recipe, turns in the CLI's own saved session, status, saved threads
     ├─ intake.rs         request-list readers, quick-scan extraction, recipe matching, Batch persistence
     ├─ icons.rs          multi-source icon search, scoring, dedupe, image clean-up
     ├─ process.rs        child processes with streamed stdout/stderr, cancel (taskkill /T), PATH reload from the registry
@@ -142,6 +143,38 @@ The Agent tab keeps a draft per recipe (`AgentState::focus`), shows the open rec
 run (with a link when the agent is busy on another recipe), clears the prompt once a run starts,
 and keeps the last 50 started prompts in `Settings::agent_prompt_history` (*History*: this
 recipe's first, then others').
+
+### Conversations (`chat.rs`)
+
+Every agent edit to a recipe is a turn in that recipe's conversation (`chat::Thread`, keyed by
+the recipe id in lower case). A turn is one ordinary agent run; what makes it a conversation is
+the CLI's own saved session:
+
+| Backend | First turn | Later turns |
+|---------|------------|-------------|
+| Claude Code | `--session-id <uuid>` (the Studio picks it) | `--resume <uuid>` |
+| Copilot CLI | `--session-id <uuid>` | `--session-id <uuid>` (resumes it) |
+| Codex | `exec` without `--ephemeral`; the id is read from its `session id:` header | `exec resume <id>`, sandbox set through `-c sandbox_mode=…` |
+
+The first turn sends the full prompt (guardrails, approvals, task). Later turns send only the next
+message with a reminder that the rules still apply, because the session already holds them. Tool
+permissions and denials are passed again on every run, so a resumed session never gains a tool.
+When there is nothing to resume (another backend was chosen, or the CLI reports no such session,
+`chat::session_missing`), a new session starts with the full prompt and a recap of the last twelve
+messages.
+
+The guardrails let an agent ask: when it cannot go on without a decision only the user can make,
+it ends its report with `STUDIO-QUESTION: <question>`, and the user's reply is the next turn.
+`chat::outcome` reads a finished turn into a status, the agent's reply (its standard output
+without the `STUDIO-` control lines) and the question.
+
+Status, by how much it needs the user (the order dots are listed in): *needs input* (a question,
+an approval, or live-test consent), *failed* (the agent errored, was blocked, or repairs gave up),
+*working*, *queued*, *complete*, and *idle*. Threads are saved to
+`%APPDATA%\YardstickStudio\chats\<workspace>-<hash>\<key>.json` through a temporary file; a
+thread loaded while *working* or *queued* was interrupted by a restart and becomes *idle* with a
+note. All of this is in `ystudio-core`, so a command-line front end can share the same
+conversations.
 
 Job logs are virtualised (`show_rows`), so egui's label selection cannot span rows that have
 scrolled away. `app::job_log` therefore selects whole lines by index: click, drag (scrolling past
