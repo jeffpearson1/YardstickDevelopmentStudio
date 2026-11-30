@@ -114,12 +114,32 @@ impl App {
         self.errors.last().filter(|_| !self.succeeded).map(|e| ("Processing".to_string(), e.clone()))
     }
 
+    /// [`Self::failure`] for display: any web page a server sent back with
+    /// the error (a Cloudflare challenge's HTML and CSS) is cut off.
+    pub fn failure_summary(&self) -> Option<(String, String)> {
+        self.failure().map(|(stage, message)| (stage, without_page(&message)))
+    }
+
     pub fn name(&self) -> &str {
         self.display_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&self.id)
     }
 
     pub fn kind(&self) -> Kind {
         self.failure().map(|(stage, message)| classify(&stage, &message)).unwrap_or(Kind::Recipe)
+    }
+}
+
+/// `message` up to the first sign of an HTML page or stylesheet, with `…` when
+/// something was cut.
+fn without_page(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    let cut = ["<!doctype", "<html", "<head", "<body", "<style", "*{", "html{", "body{"]
+        .iter()
+        .filter_map(|m| lower.find(m))
+        .min();
+    match cut {
+        Some(i) => format!("{}…", message[..i].trim_end().trim_end_matches(['.', '…'])),
+        None => message.to_string(),
     }
 }
 
@@ -273,6 +293,14 @@ mod tests {
         // Windows PowerShell and pwsh's utf8 both may write a BOM.
         std::fs::write(&path, format!("\u{feff}{RESULT}")).unwrap();
         read_report(&path, Path::new(r"C:\Yardstick\YLog.log")).unwrap()
+    }
+
+    #[test]
+    fn summaries_drop_the_page_a_server_sent_back() {
+        let cloudflare = "Response status code does not indicate success: 403 (Forbidden). Just a moment...*{box-sizing:border-box}html{line-height:1.15}";
+        assert_eq!(without_page(cloudflare), "Response status code does not indicate success: 403 (Forbidden). Just a moment…");
+        assert_eq!(without_page("Bad gateway <!DOCTYPE html><html>"), "Bad gateway…");
+        assert_eq!(without_page("Installer exit code 1603"), "Installer exit code 1603");
     }
 
     #[test]

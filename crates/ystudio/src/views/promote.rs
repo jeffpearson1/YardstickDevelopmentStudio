@@ -40,6 +40,18 @@ pub struct PromoteState {
     pull_requests_rx: Option<Receiver<PullRequestResults>>,
     pull_requests_error: Option<String>,
     pub(crate) pull_requests_loaded: bool,
+    /// "Close this pull request?" or "Delete this recipe?", waiting for an answer.
+    removal: Option<Removal>,
+    /// Pull requests being closed on GitHub: the result says what happened.
+    close_rx: Option<Receiver<Result<String, String>>>,
+}
+
+enum Removal {
+    /// Close pull request `number`, which carries `recipes`.
+    ClosePr { number: u64, recipes: Vec<String> },
+    /// Move development recipe `id` to the Recycle Bin, and close its open
+    /// pull request `pr` too when `close_pr` is ticked.
+    Delete { id: String, pr: Option<u64>, close_pr: bool },
 }
 
 impl PromoteState {
@@ -156,6 +168,15 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     if !super::recipe_status_badge(app, ui, id) {
                         theme::badge(ui, "never tested", theme::grey());
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(app.writable() && !app.promote.running(), egui::Button::new(RichText::new(theme::icon::DELETE).family(theme::icon_family())).frame_when_inactive(false))
+                            .on_hover_text(format!("Delete {id}…"))
+                            .clicked()
+                        {
+                            let pr = open_pull_request_for(app, id);
+                            app.promote.removal = Some(Removal::Delete { id: id.clone(), pr, close_pr: pr.is_some() });
+                        }
+                    });
                 });
             }
         });
@@ -280,7 +301,9 @@ fn pull_request_monitor(app: &mut StudioApp, ui: &mut Ui) {
     if let Some(error) = &app.promote.pull_requests_error {
         theme::banner(ui, theme::red(), |ui| {
             ui.label(error);
-            ui.label(RichText::new("Use Refresh after GitHub CLI is signed in or the connection is restored.").small());
+            if !error.contains("Your sign-in is fine") {
+                ui.label(RichText::new("Use Refresh after GitHub CLI is signed in or the connection is restored.").small());
+            }
         });
         return;
     }
@@ -306,6 +329,15 @@ fn pull_request_monitor(app: &mut StudioApp, ui: &mut Ui) {
                     if !pr.review_decision.is_empty() { theme::badge(ui, readable_state(&pr.review_decision), state_color(&pr.review_decision)); }
                     if !pr.merge_state.is_empty() { theme::badge(ui, readable_state(&pr.merge_state), state_color(&pr.merge_state)); }
                     ui.hyperlink_to("Open on GitHub", &pr.url);
+                    let has_gh = matches!(app.promote.repo, Some((_, _, Some(_))));
+                    if ui.add_enabled(has_gh && app.promote.close_rx.is_none(), egui::Button::new(format!("{}  Close pull request…", theme::icon::CLOSE)).small())
+                        .on_hover_text("Close it on GitHub without merging, and delete its branch")
+                        .on_disabled_hover_text("Closing a pull request from here needs GitHub CLI (gh), signed in.")
+                        .clicked()
+                    {
+                        let recipes = app.promote.pull_requests.iter().filter(|p| p.number == pr.number).map(|p| p.recipe_id.clone()).collect();
+                        app.promote.removal = Some(Removal::ClosePr { number: pr.number, recipes });
+                    }
                 });
                 if !pr.title.is_empty() {
                     ui.label(&pr.title);
@@ -477,8 +509,109 @@ pub(crate) fn poll(app: &mut StudioApp) {
 /// The confirmation before pushing, and the browser prompts after.
 pub fn modals(app: &mut StudioApp, ctx: &egui::Context) {
     poll(app);
+    poll_close(app);
+    removal_modal(app, ctx);
     confirm_modal(app, ctx);
     browser_prompt(app, ctx);
+}
+
+/// The open pull request that carries `id`, if the last refresh saw one.
+fn open_pull_request_for(app: &StudioApp, id: &str) -> Option<u64> {
+    app.promote.pull_requests.iter()
+        .find(|p| p.recipe_id.eq_ignore_ascii_case(id) && (p.state.eq_ignore_ascii_case("OPEN") || p.state.is_empty()))
+        .map(|p| p.number)
+}
+
+fn removal_modal(app: &mut StudioApp, ctx: &egui::Context) {
+    let Some(removal) = app.promote.removal.as_mut() else { return };
+    let mut choice = None;
+    egui::Modal::new(egui::Id::unique("promote-removal")).show(ctx, |ui| {
+        ui.set_max_width(460.0);
+        match removal {
+            Removal::ClosePr { number, recipes } => {
+                ui.heading(format!("Close pull request #{number}?"));
+                ui.label("GitHub closes it without merging and deletes its branch. Production never sees these changes. The development copy stays, so you can publish it again later.");
+                if recipes.len() > 1 {
+                    ui.colored_label(theme::amber(), format!("This pull request carries {} recipes: {}.", recipes.len(), recipes.join(", ")));
+                }
+            }
+            Removal::Delete { id, pr, close_pr } => {
+                ui.heading(format!("Delete {id}?"));
+                ui.label(format!("Recipes\\Development\\{id}.yaml moves to the Recycle Bin, so you can restore it from there. Its icon and test history are kept."));
+                if let Some(n) = pr {
+                    ui.checkbox(close_pr, format!("Also close its pull request #{n} and delete the branch"));
+                }
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let label = match removal {
+                Removal::ClosePr { .. } => format!("{}  Close pull request", theme::icon::CLOSE),
+                Removal::Delete { .. } => format!("{}  Delete", theme::icon::DELETE),
+            };
+            if theme::primary(ui, true, label).clicked() {
+                choice = Some(true);
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(false);
+            }
+        });
+    });
+    match choice {
+        Some(true) => match app.promote.removal.take() {
+            Some(Removal::ClosePr { number, .. }) => close_in_background(app, number, format!("Closed pull request #{number}.")),
+            Some(Removal::Delete { id, pr, close_pr }) => delete_recipe(app, &id, pr.filter(|_| close_pr)),
+            None => {}
+        },
+        Some(false) => app.promote.removal = None,
+        None => {}
+    }
+}
+
+fn delete_recipe(app: &mut StudioApp, id: &str, close_pr: Option<u64>) {
+    let Some(path) = app.ws.as_ref().map(|w| w.development_recipe_path(id)) else { return };
+    if let Err(e) = super::recycle(&path) {
+        app.error(format!("{e:#}"));
+        return;
+    }
+    if app.recipe.as_ref().is_some_and(|r| r.id.eq_ignore_ascii_case(id)) {
+        app.recipe = None;
+    }
+    app.promote.selected.remove(id);
+    app.refresh_recipes();
+    match close_pr {
+        Some(n) => close_in_background(app, n, format!("Moved {id} to the Recycle Bin and closed pull request #{n}.")),
+        None => app.notify(format!("Moved {id} to the Recycle Bin.")),
+    }
+}
+
+fn close_in_background(app: &mut StudioApp, number: u64, done: String) {
+    let Some(ws) = app.ws.as_ref() else { return };
+    let root = ws.root.clone();
+    let Some((Ok(repo), Some(gh))) = repo(app) else {
+        app.error("Closing a pull request needs GitHub CLI (gh), signed in.");
+        return;
+    };
+    let (tx, rx) = channel();
+    let waker = app.waker.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(promote::close_pull_request(&root, &repo, &gh, number).map(|()| done).map_err(|e| format!("{e:#}")));
+        waker();
+    });
+    app.promote.close_rx = Some(rx);
+}
+
+fn poll_close(app: &mut StudioApp) {
+    let Some(result) = app.promote.close_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+    app.promote.close_rx = None;
+    match result {
+        Ok(text) => {
+            app.notify(text);
+            app.promote.pull_requests_loaded = false;
+            refresh_pull_requests(app);
+        }
+        Err(e) => app.error(e),
+    }
 }
 
 fn browser_prompt(app: &mut StudioApp, ctx: &egui::Context) {

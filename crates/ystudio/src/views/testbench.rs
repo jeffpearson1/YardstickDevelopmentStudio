@@ -9,8 +9,6 @@ use ystudio_core::workspace::WorkspaceKind;
 use crate::app::{Step, StepState, StudioApp, View, job_log};
 use crate::theme::{self, FluentText as _};
 
-const SAFE_LADDER: [Step; 3] = [Step::Lint, Step::Schema, Step::DryRun];
-
 pub fn show(app: &mut StudioApp, ui: &mut Ui) {
     if !super::need_recipe(app, ui) {
         return;
@@ -20,7 +18,11 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
 
     let writable = app.writable();
     let id = app.recipe.as_ref().unwrap().id.clone();
-    let busy = crate::workflow::busy(app) || !app.batch.queue.is_empty();
+    // Checks go through the shared test coordinator: they may join a run that is
+    // testing other recipes, but not one that must run alone or is testing this one.
+    let testing = crate::workflow::testing(app, &id);
+    let single_step = !app.bench.queue.is_empty() || app.jobs.iter().any(|j| j.proc.is_running() && matches!(j.kind, crate::app::JobKind::Harness { .. }));
+    let busy = testing || single_step || crate::workflow::exclusive_busy(app) || app.workflow.request.is_some();
 
     super::dropbox_banner(app, ui, std::slice::from_ref(&id));
     if matches!(app.ws.as_ref().map(|w| &w.kind), Some(WorkspaceKind::Unconfigured)) {
@@ -33,18 +35,23 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         egui::ScrollArea::vertical().id_salt("bench-steps-scroll").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if theme::primary(ui, writable && !busy, RichText::new("\u{E768}  Run all checks"))
-                    .on_hover_text("Lint → schema → download → package → dry run → live test. Stops on failure and asks for consent before the live test.")
+                    .on_hover_text("Lint → schema → download → package → dry run → live test, as Recipe Builder runs them. \
+                                    You consent once when you start; a system-context recipe asks for UAC then too, and its live test runs in that elevated session.")
                     .clicked()
+                    && save_first(app)
                 {
-                    app.run_steps(&Step::ALL);
+                    crate::workflow::check_recipe(app, &id, true);
                 }
                 if ui.add_enabled(writable && !busy, egui::Button::new("Run safe checks"))
-                    .on_hover_text("Lint → schema → dry run (-WhatIf). Nothing is installed.")
+                    .on_hover_text("Lint → schema → download → package → dry run (-WhatIf). Nothing is installed, so there is nothing to approve.")
                     .clicked()
+                    && save_first(app)
                 {
-                    app.run_steps(&SAFE_LADDER);
+                    crate::workflow::check_recipe(app, &id, false);
                 }
-                if busy
+                if testing && ui.button("\u{E71A}  Stop").on_hover_text("Stops the test run, with any other recipes it was testing").clicked() {
+                    crate::workflow::stop(app, true);
+                } else if single_step
                     && let Some(job) = app.bench.last_job.and_then(|j| app.job_mut(j))
                     && ui.button("\u{E71A}  Stop").clicked()
                 {
@@ -52,6 +59,9 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     app.bench.queue.clear();
                 }
             });
+            if testing {
+                ui.label(RichText::new(&app.workflow.message).small().weak());
+            }
             ui.add_space(10.0);
             // A checklist rather than a card per step: what each step runs is on hover.
             for step in Step::ALL {
@@ -60,12 +70,18 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     ui.set_min_height(30.0);
                     let (icon, color) = match state {
                         None => ("\u{EA3A}", theme::grey()),
-                        Some(StepState::Running) => ("\u{F16A}", theme::blue()),
+                        Some(StepState::Running) => ("", theme::blue()),
                         Some(StepState::Pass) => ("\u{E73E}", theme::green()),
                         Some(StepState::Warn) => ("\u{E7BA}", theme::amber()),
                         Some(StepState::Fail) => ("\u{E711}", theme::red()),
                     };
-                    ui.label(RichText::new(icon).color(color).size(16.0));
+                    if state == Some(StepState::Running) {
+                        // The same spinning dot as everywhere else in the Studio.
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        theme::paint_status_dot(ui, rect.center(), ystudio_core::chat::Status::Working);
+                    } else {
+                        ui.label(RichText::new(icon).color(color).size(16.0));
+                    }
                     let mut title = RichText::new(step.title());
                     if step == Step::Live {
                         title = title.color(theme::red());
@@ -79,9 +95,17 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let enabled = !busy && (writable || step == Step::Lint);
                         let label = if step == Step::Live { "Run live…" } else { "Run" };
-                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        let button = ui.add_enabled(enabled, egui::Button::new(label));
+                        let button = if step == Step::Live {
+                            button.on_hover_text("A live test runs with all the checks before it, through the same consent and elevated session as Run all checks.")
+                        } else {
+                            button
+                        };
+                        if button.clicked() {
                             if step == Step::Live {
-                                app.run_steps(&[Step::Live]);
+                                if save_first(app) {
+                                    crate::workflow::check_recipe(app, &id, true);
+                                }
                             } else {
                                 app.bench.queue.clear();
                                 app.bench.queue_recipe = Some(id.clone());
@@ -154,6 +178,11 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         }
     }
     });
+}
+
+/// Saves the open recipe's edits so the checks test what is on screen.
+fn save_first(app: &mut StudioApp) -> bool {
+    !app.recipe.as_ref().is_some_and(|r| r.dirty()) || app.save_recipe()
 }
 
 /// The consent dialog in front of a live install test.

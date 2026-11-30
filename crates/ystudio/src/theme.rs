@@ -571,6 +571,26 @@ pub fn primary(ui: &mut Ui, enabled: bool, text: impl Into<WidgetText>) -> Respo
     .inner
 }
 
+/// A WinUI split button: one control whose main part runs `label`'s action and
+/// whose chevron opens `menu`. Returns the main part's response.
+pub fn split_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, chevron_hover: &str, menu: impl FnOnce(&mut Ui)) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let r = ui.visuals().widgets.inactive.corner_radius;
+        let main = ui.add_enabled(enabled, egui::Button::new(label).corner_radius(egui::CornerRadius { nw: r.nw, sw: r.sw, ne: 0, se: 0 }));
+        // The halves share one border line.
+        ui.add_space(-1.0);
+        let chevron = egui::Button::new(RichText::new("\u{E70D}").family(icon_family()).size(10.0))
+            .corner_radius(egui::CornerRadius { ne: r.ne, se: r.se, nw: 0, sw: 0 })
+            .min_size(vec2(26.0, main.rect.height()));
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::containers::menu::MenuButton::from_button(chevron).ui(ui, menu).0.on_hover_text(chevron_hover);
+        });
+        main
+    })
+    .inner
+}
+
 /// A NavigationView item: subtle backplate, accent selection pill, 16 px icon.
 pub fn nav_item(ui: &mut Ui, glyph: &str, label: &str, selected: bool, busy: bool) -> Response {
     let p = palette();
@@ -699,6 +719,41 @@ pub fn paint_status_dot(ui: &Ui, c: egui::Pos2, status: ystudio_core::chat::Stat
         painter.circle_stroke(c, R + 3.0, Stroke::new(1.5, color.gamma_multiply(0.55)));
     }
 }
+
+/// A conversation tab: its status dot and name, cut to [`TAB_MAX_TEXT`] with
+/// `…`. `selected` draws the accent underline of a selected pivot.
+pub fn status_tab(ui: &mut Ui, status: ystudio_core::chat::Status, selected: bool, name: &str) -> Response {
+    let p = palette();
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let color = if selected { p.text } else { p.text_secondary };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(TAB_MAX_TEXT);
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0 + galley.size().x + 10.0, 28.0), egui::Sense::click());
+    let spoken = format!("{name}, {}", status.label().to_lowercase());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, &spoken));
+    if ui.is_rect_visible(rect) {
+        let back = rect.shrink2(vec2(1.0, 2.0));
+        if resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(back, 4, p.subtle_pressed);
+        } else if resp.hovered() || selected {
+            ui.painter().rect_filled(back, 4, p.subtle_hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(back, 4, Stroke::new(2.0, p.text), egui::StrokeKind::Inside);
+        }
+        paint_status_dot(ui, egui::pos2(rect.left() + 13.0, rect.center().y - 1.0), status);
+        ui.painter().galley(egui::pos2(rect.left() + 24.0, rect.center().y - 1.0 - galley.size().y / 2.0), galley, color);
+        if selected {
+            let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 1.0));
+            ui.painter().rect_filled(bar, 1.5, p.accent);
+        }
+    }
+    resp.on_hover_text(format!("{name} · {}", status.label()))
+}
+
+/// The widest a conversation tab's name is drawn before it is cut.
+pub const TAB_MAX_TEXT: f32 = 120.0;
 
 /// A clickable status dot with no text: its name and state are the tooltip and
 /// what a screen reader announces. `selected` draws a short accent underline,

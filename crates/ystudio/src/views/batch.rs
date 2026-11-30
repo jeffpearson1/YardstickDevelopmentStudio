@@ -19,6 +19,29 @@ use crate::theme::{self, FluentText as _};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum AddAction { Existing, #[default] New, Import, Paste, Log }
 
+impl AddAction {
+    /// The split button's label: the last thing added, so it can be repeated in one click.
+    fn label(self) -> &'static str {
+        match self {
+            AddAction::Existing => "Add recipe",
+            AddAction::New => "New recipe",
+            AddAction::Import => "Import list",
+            AddAction::Paste => "Paste list",
+            AddAction::Log => "Import log",
+        }
+    }
+
+    fn hover(self) -> &'static str {
+        match self {
+            AddAction::Existing => "Add an existing recipe from the Library",
+            AddAction::New => "Create a new recipe",
+            AddAction::Import => "Import a request list from a file",
+            AddAction::Paste => "Paste a request list",
+            AddAction::Log => "Import a Yardstick log and check the recipes it failed",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum RemoveScope {
     Selected(Vec<usize>),
@@ -1141,6 +1164,12 @@ fn names_recipe(it: &BatchItem, id: &str) -> bool {
         || it.recipes.iter().any(|r| r.eq_ignore_ascii_case(id))
 }
 
+/// The recipe item `idx` of working list `batch_id` names, if that list is open.
+pub fn item_recipe_id(app: &StudioApp, batch_id: &str, idx: usize) -> Option<String> {
+    let b = app.batch.batch.as_ref().filter(|b| b.id == batch_id)?;
+    Some(b.items.get(idx)?.recipe_id()).filter(|id| !id.trim().is_empty())
+}
+
 /// A recipe was renamed: the open working list's items follow it.
 pub fn recipe_renamed(app: &mut StudioApp, old: &str, new: &str) {
     let Some(b) = app.batch.batch.as_mut() else { return };
@@ -1462,8 +1491,8 @@ fn working_list(app: &mut StudioApp, ui: &mut Ui) {
     ui.separator();
     let mut action = None;
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy, egui::Button::new("\u{E710}")).on_hover_text("Repeat the last Add action").clicked() { action = Some(app.batch.last_add); }
-        ui.menu_button("\u{E70D}", |ui| {
+        let last = app.batch.last_add;
+        let main = theme::split_button(ui, !busy, format!("{}  {}", theme::icon::ADD, last.label()), "Choose what to add", |ui| {
             if ui.button("Add existing recipe…").clicked() { action = Some(AddAction::Existing); ui.close(); }
             if ui.button("Create new recipe…").clicked() { action = Some(AddAction::New); ui.close(); }
             ui.separator();
@@ -1471,7 +1500,9 @@ fn working_list(app: &mut StudioApp, ui: &mut Ui) {
             if ui.button("Paste request list…").clicked() { action = Some(AddAction::Paste); ui.close(); }
             ui.separator();
             if ui.button("Import Yardstick log…").on_hover_text("Find the recipes a Yardstick run failed (YLog.log), then check and repair them").clicked() { action = Some(AddAction::Log); ui.close(); }
-        }).response.on_hover_text("Choose what to add");
+        });
+        if main.on_hover_text(last.hover()).clicked() { action = Some(last); }
+        ui.add_space(6.0);
         if ui.add_enabled(!busy && !app.batch.selected_items.is_empty(), egui::Button::new("\u{E738}"))
             .on_hover_text("Remove selected recipes from this list").clicked()
         {

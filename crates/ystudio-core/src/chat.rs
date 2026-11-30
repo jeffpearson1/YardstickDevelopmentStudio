@@ -120,6 +120,30 @@ pub enum Detail {
     Evidence { label: String },
     /// The turn or the Studio failed; the text says how.
     Error,
+    /// A console job that ran for this recipe (an agent turn, a harness step),
+    /// with the end of its log, so the history outlives the console.
+    Job {
+        label: String,
+        status: Status,
+        seconds: u64,
+        #[serde(default)]
+        lines: Vec<String>,
+    },
+}
+
+/// Log lines a [`Detail::Job`] keeps: the last ones.
+pub const JOB_LINES: usize = 300;
+const JOB_LINE_CHARS: usize = 400;
+
+impl Detail {
+    /// A job row keeping the last [`JOB_LINES`] non-blank lines of its log.
+    pub fn job<'a>(label: &str, status: Status, seconds: u64, lines: impl DoubleEndedIterator<Item = &'a str>) -> Detail {
+        let mut kept: Vec<String> = lines.rev().filter(|l| !l.trim().is_empty()).take(JOB_LINES).map(|l| {
+            if l.chars().count() > JOB_LINE_CHARS { format!("{}…", l.chars().take(JOB_LINE_CHARS).collect::<String>()) } else { l.to_string() }
+        }).collect();
+        kept.reverse();
+        Detail::Job { label: label.to_string(), status, seconds, lines: kept }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -650,5 +674,19 @@ mod tests {
         assert_eq!(t.messages[0].text, "5");
         let long = Message::new(Role::Agent, "a".repeat(MAX_MESSAGE_CHARS + 10), Detail::None);
         assert!(long.text.ends_with('…'));
+    }
+
+    #[test]
+    fn job_rows_keep_the_end_of_the_log_and_round_trip() {
+        let log: Vec<String> = (0..JOB_LINES + 120).map(|n| if n % 7 == 0 { " ".into() } else { format!("line {n}") }).collect();
+        let Detail::Job { lines, .. } = Detail::job("Lab: download", Status::Failed, 18, log.iter().map(String::as_str)) else { unreachable!() };
+        assert_eq!(lines.len(), JOB_LINES);
+        assert_eq!(lines.last().map(String::as_str), Some("line 419"));
+        assert!(lines.iter().all(|l| !l.trim().is_empty()));
+        let mut t = Thread::for_recipe("x");
+        t.say(Role::Studio, "", Detail::job("Lint", Status::Complete, 1, ["ok"].into_iter()));
+        let back: Thread = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+        assert!(t.recap().is_empty(), "job rows stay out of the recap");
     }
 }
