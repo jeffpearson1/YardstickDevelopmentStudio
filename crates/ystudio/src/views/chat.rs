@@ -245,14 +245,27 @@ pub fn attach_evidence(app: &mut StudioApp, recipe: &str, evidence: String) {
 /// A recipe was renamed: its conversation follows.
 pub fn rename(app: &mut StudioApp, old: &str, new: &str) {
     let old_key = chat::key_for(old);
-    if let Some(i) = index(app, &old_key) {
+    let new_key = chat::key_for(new);
+    // The new id already has a conversation: the old one's messages join it.
+    if old_key != new_key
+        && let (Some(i), Some(_)) = (index(app, &old_key), index(app, &new_key))
+    {
+        let moved = app.chat.threads.remove(i).messages;
+        let j = index(app, &new_key).unwrap();
+        let t = &mut app.chat.threads[j];
+        t.messages.extend(moved);
+        t.messages.sort_by_key(|m| m.at);
+        if let Some(store) = store(app) {
+            let _ = store.remove(&old_key);
+        }
+        save(app, j);
+    } else if let Some(i) = index(app, &old_key) {
         app.chat.threads[i].attach(new);
         if let Some(store) = store(app) {
             let _ = store.remove(&old_key);
         }
         save(app, i);
     }
-    let new_key = chat::key_for(new);
     for key in app.chat.jobs.values_mut().chain(app.chat.queue.iter_mut().map(|q| &mut q.key)).chain(app.chat.selected.iter_mut()) {
         if *key == old_key {
             *key = new_key.clone();

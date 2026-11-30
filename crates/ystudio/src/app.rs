@@ -1195,7 +1195,7 @@ impl StudioApp {
         let cancelled = self.jobs[idx].proc.cancelled;
         let started = self.jobs[idx].started_sys;
         let text = self.jobs[idx].proc.report_text();
-        let kind = self.jobs[idx].kind.clone();
+        let mut kind = self.jobs[idx].kind.clone();
         views::chat::record_job(self, id);
         // An agent turn's reply, edits and question go into its recipe's conversation.
         let mut turn = views::chat::TurnEnd::default();
@@ -1205,6 +1205,23 @@ impl StudioApp {
             changes.sort_by(|a, b| a.path().cmp(b.path()));
             turn = views::chat::turn_finished(self, id, &changes, ok, cancelled);
             agent_changes = changes;
+        }
+        // An agent that renamed its recipe: the Studio follows the new id.
+        let expected = match &kind {
+            JobKind::Agent { verification: Some(v), .. } => Some(v.recipe_id.clone()),
+            JobKind::Agent { batch_item: Some((batch_id, i)), .. } => views::batch::item_recipe_id(self, batch_id, *i),
+            JobKind::WorkflowRepair { .. } => crate::workflow::repairing_id(self, id),
+            _ => None,
+        };
+        let renames = self.follow_agent_renames(&agent_changes, expected.as_deref(), &text);
+        let renamed: String = renames.iter().map(|(old, new)| format!(" It renamed {old} to {new}.")).collect();
+        for (old, new) in renames {
+            if let JobKind::Agent { verification: Some(v), .. } = &mut kind
+                && v.recipe_id.eq_ignore_ascii_case(&old)
+            {
+                v.recipe_id = new.clone();
+            }
+            turn.changed.push(new.to_lowercase());
         }
         if cancelled && matches!(kind, JobKind::WorkflowHarness { .. } | JobKind::WorkflowRepair { .. }) {
             crate::workflow::stop(self, true);
@@ -1277,9 +1294,9 @@ impl StudioApp {
                     ystudio_core::agent::blocked_reason(&text).map(|r| format!("Blocked: {r}"))
                 };
                 match &blocker {
-                    Some(b) => self.error(format!("Agent stopped ({n} file(s) changed). {b}")),
-                    None if ok => self.notify(format!("Agent finished: {n} file(s) changed.")),
-                    None => self.error(format!("Agent exited with an error ({n} file(s) changed).")),
+                    Some(b) => self.error(format!("Agent stopped ({n} file(s) changed).{renamed} {b}")),
+                    None if ok => self.notify(format!("Agent finished: {n} file(s) changed.{renamed}")),
+                    None => self.error(format!("Agent exited with an error ({n} file(s) changed).{renamed}")),
                 }
                 let blocked = blocker.is_some();
                 if let Some((batch_id, idx)) = &batch_item {
@@ -1430,6 +1447,58 @@ impl StudioApp {
             let p = r.path.clone();
             self.open_recipe(&p);
         }
+    }
+
+    /// Recipes an agent's turn renamed, `(old, new)`, after moving Recipe
+    /// Builder's items, the conversation, the open recipe and queued tests to
+    /// the new id. A rename is one Development recipe removed and one added;
+    /// or `expected` (the recipe the turn worked on) gone while exactly one new
+    /// recipe appeared, or the agent reported one that exists.
+    fn follow_agent_renames(&mut self, changes: &[Change], expected: Option<&str>, text: &str) -> Vec<(String, String)> {
+        let Some(ws) = self.ws.clone() else { return Vec::new() };
+        let dev = &ws.layout.development_recipes;
+        let stems = |want: fn(&Change) -> bool| -> Vec<String> {
+            changes.iter().filter(|c| want(c)).map(Change::path)
+                .filter(|p| p.parent().is_some_and(|d| ystudio_core::same_path(d, dev)) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("yaml")))
+                .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let removed = stems(|c| matches!(c, Change::Removed(_)));
+        let added = stems(|c| matches!(c, Change::Added(_)));
+        let exists = |id: &str| ws.development_recipe_path(id).is_file();
+        let mut renames = Vec::new();
+        if let ([old], [new]) = (removed.as_slice(), added.as_slice()) {
+            renames.push((old.clone(), new.clone()));
+        } else if let Some(old) = expected.filter(|e| !e.trim().is_empty() && !exists(e)) {
+            let reported: Vec<String> = ystudio_core::agent::reported_recipes(text).into_iter().filter(|id| exists(id)).collect();
+            let new = match (added.as_slice(), reported.as_slice()) {
+                ([new], _) => Some(new.clone()),
+                ([], [new]) => Some(new.clone()),
+                _ => None,
+            };
+            if let Some(new) = new {
+                renames.push((old.to_string(), new));
+            }
+        }
+        renames.retain(|(old, new)| !old.eq_ignore_ascii_case(new) && exists(new));
+        for (old, new) in &renames {
+            views::batch::recipe_renamed(self, old, new);
+            self.agent.rename(old, new);
+            views::chat::rename(self, old, new);
+            crate::workflow::recipe_renamed(self, old, new);
+            if self.icons.recipe_id.as_deref().is_some_and(|i| i.eq_ignore_ascii_case(old)) {
+                self.icons.recipe_id = Some(new.clone());
+            }
+            let open_old = self.recipe.as_ref().is_some_and(|r| r.id.eq_ignore_ascii_case(old) && !r.dirty());
+            self.refresh_recipes();
+            if open_old {
+                let view = self.view;
+                self.open_recipe(&ws.development_recipe_path(new));
+                self.view = view;
+            }
+            self.notify(format!("The agent renamed {old} to {new}; Recipe Builder now uses {new}."));
+        }
+        renames
     }
 
     // ---- test bench ------------------------------------------------------

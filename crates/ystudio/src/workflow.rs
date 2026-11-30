@@ -272,6 +272,41 @@ pub fn testing(app: &StudioApp, recipe: &str) -> bool {
     app.workflow.run.as_ref().is_some_and(|r| !r.stopped && !r.cancelled && r.targets().any(|t| t.id.eq_ignore_ascii_case(recipe)))
 }
 
+/// The Test tab's checks for one recipe, through the same coordinator as
+/// Recipe Builder. `live` asks for consent and, for a system-context recipe,
+/// raises the one UAC prompt up front; the live test then runs in the elevated
+/// session. Without it, the safe checks run at once with nothing to approve.
+pub fn check_recipe(app: &mut StudioApp, id: &str, live: bool) {
+    let target = Target { id: id.to_string(), items: Vec::new() };
+    if live {
+        app.workflow.options.live = true;
+        request(app, Request::BatchTests(vec![target]));
+        return;
+    }
+    if exclusive_busy(app) || app.workflow.request.is_some() || !app.writable() {
+        app.error("Finish the active test run and use a writable development workspace first.");
+        return;
+    }
+    let options = Options { live: false, attempts: app.workflow.options.attempts, consent: Consent::None };
+    enqueue(app, target, options, false, false);
+}
+
+/// The recipe repair agent `job` is working on.
+pub fn repairing_id(app: &StudioApp, job: u64) -> Option<String> {
+    app.workflow.run.as_ref()?.repairing.iter().find(|(j, _)| *j == job).map(|(_, t)| t.target.id.clone())
+}
+
+/// A recipe was renamed: every test the coordinator holds for it follows.
+pub fn recipe_renamed(app: &mut StudioApp, old: &str, new: &str) {
+    let Some(run) = app.workflow.run.as_mut() else { return };
+    let jobs = run.current.iter_mut().chain(run.queue.iter_mut()).chain(run.repairing.iter_mut().map(|(_, j)| j)).chain(run.repair_waiting.iter_mut().map(|(j, _)| j));
+    for job in jobs {
+        if job.target.id.eq_ignore_ascii_case(old) {
+            job.target.id = new.to_string();
+        }
+    }
+}
+
 /// Whether an agent or a check run is working on an item of `batch_id`.
 pub fn works_on(app: &StudioApp, batch_id: &str) -> bool {
     let agent = app.jobs.iter().any(|j| {
@@ -301,6 +336,7 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
         Request::BatchAuthor(indices) => ("Create, test and repair recipes",
             indices.iter().filter_map(|&i| app.batch.batch.as_ref()?.items.get(i))
                 .map(|it| format!("{} ({})", it.app, it.recipe_id())).collect(), true),
+        Request::BatchTests(targets) if targets.len() == 1 => ("Run all checks", targets.iter().map(|t| t.id.clone()).collect(), false),
         Request::BatchTests(targets) => ("Test batch recipes", targets.iter().map(|t| t.id.clone()).collect(), false),
         Request::BatchRepair(targets) => ("Repair batch recipes with agent", targets.iter().map(|t| if shipped_only(&t.id) {
             format!("{} (shipped recipe; copied into Recipes\\Development first)", t.id)
@@ -321,6 +357,8 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.label("Studio runs lint, schema, download, package and dry-run checks sequentially.");
         if repairs {
             ui.label(format!("Up to {} test attempts per recipe. Recipe failures go back to the agent; environmental blockers stop repair.", app.workflow.options.attempts));
+        } else if labels.len() == 1 {
+            ui.label("The recipe is not changed. The checks stop at the first failure.");
         } else {
             ui.label("No recipes are changed. A failure stops that recipe, then testing continues with the next.");
         }
@@ -1817,5 +1855,49 @@ Copy-Item (Join-Path $PSScriptRoot 'result.fake.json') $ResultPath
         render(&mut app, "setup-finished", 1400, 1000);
         app.setup.step = crate::views::setup::Step::Done;
         render(&mut app, "setup-done", 1400, 900);
+    }
+    #[test]
+    fn the_test_tab_uses_the_coordinator_and_asks_for_consent_up_front() {
+        let (_dir, mut app) = fake_app();
+        // Safe checks need no approval: the coordinator starts on them at once.
+        check_recipe(&mut app, "user", false);
+        assert!(testing(&app, "user") && app.workflow.request.is_none());
+        assert!(app.jobs.iter().any(|j| matches!(&j.kind, JobKind::WorkflowHarness { recipe_id, .. } if recipe_id == "user")));
+        stop(&mut app, true);
+        // All checks: one consent dialog, which raises the UAC prompt when started.
+        app.workflow.options.live = false;
+        check_recipe(&mut app, "app", true);
+        assert!(matches!(&app.workflow.request, Some(Request::BatchTests(t)) if t.len() == 1 && t[0].id == "app"));
+        assert!(app.workflow.options.live, "Run all checks always includes the live test");
+        assert_eq!(app.workflow.contexts, Contexts { system: 1, ..Contexts::default() }, "a system-context recipe gets the elevated session");
+        render(&mut app, "testbench-consent", 1200, 800);
+    }
+
+    #[test]
+    fn an_agent_that_renames_its_recipe_moves_the_working_list_with_it() {
+        let (dir, mut app) = fake_app();
+        let ws = app.ws.clone().unwrap();
+        let mut list = ystudio_core::intake::Batch::from_items("working", vec![ystudio_core::intake::BatchItem {
+            app: "App".into(), existing_recipe: "app".into(), recipes: vec!["app".into()], ..Default::default()
+        }]);
+        list.id = dir.path().join("working-list").to_string_lossy().into_owned();
+        let batch_id = list.id.clone();
+        app.batch.batch = Some(list);
+        crate::views::chat::say(&mut app, "app", ystudio_core::chat::Role::User, "Fix it", ystudio_core::chat::Detail::None);
+        let before = Snapshot::take(&ws);
+        let spec = ystudio_core::process::ProcessSpec::new("agent", "agent", &ws.root);
+        let (proc, feed) = ystudio_core::process::RunningProcess::remote(spec, "test", None, Box::new(|| {}));
+        app.add_job(proc, JobKind::Agent { before, batch_item: Some((batch_id, 0)), verification: None });
+        // The agent renames app to app-suite.
+        let dev = &ws.layout.development_recipes;
+        let text = std::fs::read_to_string(dev.join("app.yaml")).unwrap().replace("id: app", "id: app-suite");
+        std::fs::write(dev.join("app-suite.yaml"), text).unwrap();
+        std::fs::remove_file(dev.join("app.yaml")).unwrap();
+        feed.exited(Some(0));
+        render(&mut app, "agent-rename", 600, 400);
+        let item = &app.batch.batch.as_ref().unwrap().items[0];
+        assert_eq!((item.existing_recipe.as_str(), item.recipes.as_slice()), ("app-suite", ["app-suite".to_string()].as_slice()));
+        assert!(app.chat.threads.iter().any(|t| t.key == "app-suite") && !app.chat.threads.iter().any(|t| t.key == "app"), "the conversation follows");
+        assert!(app.status.text.contains("It renamed app to app-suite."), "{}", app.status.text);
     }
 }

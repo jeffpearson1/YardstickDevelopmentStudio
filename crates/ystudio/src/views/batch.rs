@@ -1164,6 +1164,12 @@ fn names_recipe(it: &BatchItem, id: &str) -> bool {
         || it.recipes.iter().any(|r| r.eq_ignore_ascii_case(id))
 }
 
+/// The recipe item `idx` of working list `batch_id` names, if that list is open.
+pub fn item_recipe_id(app: &StudioApp, batch_id: &str, idx: usize) -> Option<String> {
+    let b = app.batch.batch.as_ref().filter(|b| b.id == batch_id)?;
+    Some(b.items.get(idx)?.recipe_id()).filter(|id| !id.trim().is_empty())
+}
+
 /// A recipe was renamed: the open working list's items follow it.
 pub fn recipe_renamed(app: &mut StudioApp, old: &str, new: &str) {
     let Some(b) = app.batch.batch.as_mut() else { return };
