@@ -57,6 +57,8 @@ pub struct ChatState {
     /// How many older messages the user asked to see.
     earlier: usize,
     focus_composer: bool,
+    /// Bring the selected tab into view on the next frame.
+    scroll_to_tab: bool,
 }
 
 /// Who asked for a turn, for the line the transcript shows above it. The
@@ -154,7 +156,59 @@ pub fn status_of(app: &StudioApp, t: &Thread) -> Status {
     if t.recipe.as_deref().is_some_and(|id| crate::workflow::testing(app, id)) {
         return Status::Working;
     }
+    // A test step run from the Test tab, or a tenant run, for this recipe.
+    let tested = app.jobs.iter().any(|j| j.proc.is_running() && recipe_of(&j.kind).is_some_and(|id| chat::key_for(&id) == t.key));
+    if tested {
+        return Status::Working;
+    }
     t.status
+}
+
+/// How long an idle conversation keeps its tab after its last message.
+const TAB_IDLE_SECS: u64 = 8 * 3600;
+
+/// The conversations with a tab, oldest first so tabs keep their places:
+/// every one with a dot, and idle ones from the last few hours.
+pub fn tabs(app: &StudioApp) -> Vec<(String, String, Status)> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut v: Vec<(&Thread, Status)> = app.chat.threads.iter()
+        .map(|t| (t, status_of(app, t)))
+        .filter(|(t, s)| *s != Status::Idle || app.chat.selected.as_deref() == Some(t.key.as_str()) || (!t.messages.is_empty() && now.saturating_sub(t.updated) < TAB_IDLE_SECS))
+        .collect();
+    v.sort_by(|a, b| a.0.created.cmp(&b.0.created).then(a.0.key.cmp(&b.0.key)));
+    v.into_iter().map(|(t, s)| (t.key.clone(), t.title.clone(), s)).collect()
+}
+
+/// Keeps a finished job in the conversation it belongs to: an agent turn's own,
+/// or the conversation of the recipe a harness or tenant run tested.
+pub fn record_job(app: &mut StudioApp, job: u64) {
+    let Some(j) = app.job(job) else { return };
+    let (key, recipe) = match app.chat.jobs.get(&job) {
+        Some(k) => (k.clone(), None),
+        None => match recipe_of(&j.kind) {
+            Some(id) => (chat::key_for(&id), Some(id)),
+            None => return,
+        },
+    };
+    let detail = Detail::job(&j.proc.spec.label, crate::app::job_status(&j.proc), j.proc.elapsed().as_secs(), j.proc.lines.iter().map(|l| l.text.as_str()));
+    let i = match recipe {
+        Some(id) => ensure(app, &key, Some(&id)),
+        None => match index(app, &key) {
+            Some(i) => i,
+            None => return,
+        },
+    };
+    app.chat.threads[i].say(Role::Studio, "", detail);
+    save(app, i);
+}
+
+/// The recipe a job tested, for jobs that are not a conversation's turn.
+fn recipe_of(kind: &crate::app::JobKind) -> Option<String> {
+    use crate::app::JobKind;
+    match kind {
+        JobKind::Harness { recipe_id, .. } | JobKind::WorkflowHarness { recipe_id, .. } | JobKind::TenantRun { recipe_id, .. } | JobKind::TenantRemove { recipe_id, .. } => Some(recipe_id.clone()),
+        _ => None,
+    }
 }
 
 /// The running turn of `key`, if any.
@@ -607,7 +661,7 @@ fn icon_button(glyph: &str) -> egui::Button<'static> {
 /// One row: the conversations' dots (or the panel's name when there are none)
 /// and the panel's actions; under it, the selected conversation's recipe.
 fn header(app: &mut StudioApp, ui: &mut Ui) {
-    let dots = dots(app);
+    let dots = tabs(app);
     let key = app.chat.selected.clone();
     let thread = key.as_ref().and_then(|k| app.chat.threads.iter().find(|t| &t.key == k));
     let has_thread = thread.is_some_and(|t| !t.messages.is_empty());
@@ -629,10 +683,15 @@ fn header(app: &mut StudioApp, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (k, title, status) in &dots {
                         let selected = key.as_deref() == Some(k.as_str());
-                        if theme::status_dot(ui, *status, selected, title).clicked() {
+                        let response = theme::status_tab(ui, *status, selected, title);
+                        if selected && app.chat.scroll_to_tab {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
                             pick = Some(k.clone());
                         }
                     }
+                    app.chat.scroll_to_tab = false;
                 });
             });
         }
@@ -664,6 +723,7 @@ fn header(app: &mut StudioApp, ui: &mut Ui) {
         });
     });
     if let Some(k) = pick {
+        app.chat.scroll_to_tab = true;
         app.chat.selected = Some(k);
         app.chat.earlier = 0;
         app.chat.focus_composer = true;
@@ -864,6 +924,7 @@ fn message(app: &mut StudioApp, ui: &mut Ui, m: &chat::Message, open: bool, acti
             }
         }
         (_, Detail::Checks { checks }) => check_chips(ui, checks),
+        (_, Detail::Job { label, status, seconds, lines }) => job_row(ui, m.at, label, *status, *seconds, lines),
         (_, Detail::Error) => {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(theme::icon::ERROR).family(theme::icon_family()).small().color(theme::red()));
@@ -873,6 +934,73 @@ fn message(app: &mut StudioApp, ui: &mut Ui, m: &chat::Message, open: bool, acti
         _ => {
             ui.add(egui::Label::new(RichText::new(&m.text).small().weak()).wrap().selectable(true));
         }
+    }
+}
+
+/// A console job kept in the conversation: one line (status dot, name, how long
+/// it took, when) that opens to the end of its log.
+fn job_row(ui: &mut Ui, at: u64, label: &str, status: Status, seconds: u64, lines: &[String]) {
+    let p = theme::palette();
+    let id = ui.make_persistent_id(("chat-job", at, label));
+    let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let open = state.is_open();
+    let duration = ystudio_core::process::fmt_duration(std::time::Duration::from_secs(seconds));
+    let header = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 4, p.subtle_hover);
+        }
+        let chevron = if open { "\u{E70D}" } else { "\u{E76C}" };
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::CENTER_CENTER, chevron, egui::FontId::new(9.0, theme::icon_family()), p.text_secondary);
+        theme::paint_status_dot(ui, egui::pos2(rect.left() + 24.0, rect.center().y), status);
+        let detail = ui.painter().layout_no_wrap(format!("{duration} · {}", ago(at)), small.clone(), p.text_secondary);
+        let detail_x = rect.right() - 4.0 - detail.size().x;
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), small, ui.visuals().text_color());
+        job.wrap = egui::text::TextWrapping::truncate_at_width((detail_x - 8.0 - (rect.left() + 34.0)).max(20.0));
+        let name = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(rect.left() + 34.0, rect.center().y - name.size().y / 2.0), name, ui.visuals().text_color());
+        ui.painter().galley(egui::pos2(detail_x, rect.center().y - detail.size().y / 2.0), detail, p.text_secondary);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}, {}, {duration}", status.label().to_lowercase())));
+        resp.on_hover_text(if open { "Hide the log" } else { "Show the log" })
+    }).inner;
+    let mut state = state;
+    if header.clicked() {
+        state.toggle(ui);
+    }
+    state.show_body_unindented(ui, |ui| {
+        egui::Frame::new().fill(p.control).stroke(egui::Stroke::new(1.0, p.card_stroke)).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if lines.is_empty() {
+                ui.label(RichText::new("The job wrote nothing.").small().weak());
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(("chat-job-log", at, label)).max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+                for l in lines {
+                    ui.add(egui::Label::new(RichText::new(l).monospace().small()).wrap().selectable(true));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Copy log").clicked() {
+                    ui.ctx().copy_text(lines.join("\n"));
+                }
+                if lines.len() >= chat::JOB_LINES {
+                    ui.label(RichText::new(format!("Last {} lines.", chat::JOB_LINES)).small().weak());
+                }
+            });
+        });
+    });
+}
+
+/// How long ago `at` (seconds since the epoch) was, in words.
+fn ago(at: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(at);
+    match now.saturating_sub(at) {
+        0..60 => "just now".to_string(),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s @ 3600..86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86_400),
     }
 }
 
@@ -1084,6 +1212,49 @@ mod tests {
         let (proc, feed) = ystudio_core::process::RunningProcess::remote(spec, "test", None, Box::new(|| {}));
         let kind = crate::app::JobKind::Agent { before: ystudio_core::agent::Snapshot::default(), batch_item: None, verification: None };
         (app.add_job(proc, kind), feed)
+    }
+
+    /// A running harness step for `recipe`, named `label`.
+    fn fake_step(app: &mut StudioApp, recipe: &str, label: &str) -> (u64, ystudio_core::process::Feed) {
+        let spec = ProcessSpec::new(label, "pwsh", &app.ws.as_ref().unwrap().root);
+        let (proc, feed) = ystudio_core::process::RunningProcess::remote(spec, "test", None, Box::new(|| {}));
+        let kind = crate::app::JobKind::Harness { step: Step::Download, recipe_id: recipe.into() };
+        (app.add_job(proc, kind), feed)
+    }
+
+    #[test]
+    fn finished_jobs_join_their_recipes_conversation_and_the_console_keeps_ten() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        let mut feeds = Vec::new();
+        for n in 0..13 {
+            let (_, feed) = fake_step(&mut app, if n % 2 == 0 { "7zip" } else { "notepadplusplus" }, &format!("Lab: download {n}"));
+            feed.line(Stream::Stdout, format!("> Invoke-YardstickLab step {n}"));
+            feed.line(Stream::Stdout, "Downloaded 1 file".into());
+            feed.exited(Some(if n == 12 { 1 } else { 0 }));
+            feeds.push(feed);
+        }
+        let (running, _live) = fake_step(&mut app, "7zip", "Install test (LIVE)");
+        let (agent, _agent_feed) = fake_agent(&mut app);
+        say(&mut app, "seospider", Role::User, "Fix the 403", Detail::None);
+        bind(&mut app, "seospider", Some(agent));
+        app.console_open = true;
+        app.console_job = Some(running);
+        app.chat.open = true;
+        app.chat.selected = Some("7zip".into());
+        crate::workflow::tests::render(&mut app, "console-jobs", 1500, 900);
+        assert_eq!(app.jobs.iter().filter(|j| !j.proc.is_running()).count(), 10, "finished jobs past the newest ten are dropped");
+        assert!(app.job(running).is_some() && app.job(agent).is_some(), "running jobs are never dropped");
+        let seven = app.chat.threads.iter().find(|t| t.key == "7zip").unwrap();
+        let rows: Vec<&str> = seven.messages.iter().filter_map(|m| match &m.detail { Detail::Job { label, .. } => Some(label.as_str()), _ => None }).collect();
+        assert_eq!(rows.len(), 7, "every 7zip job is kept in its conversation, even the dropped ones: {rows:?}");
+        let Detail::Job { status, lines, .. } = &seven.messages.last().unwrap().detail else { panic!() };
+        assert_eq!(*status, Status::Failed);
+        assert!(lines.iter().any(|l| l == "Downloaded 1 file"), "{lines:?}");
+        let tabs: Vec<(String, Status)> = tabs(&app).into_iter().map(|(k, _, s)| (k, s)).collect();
+        assert!(tabs.contains(&("7zip".into(), Status::Working)), "a running test step shows on its recipe's tab: {tabs:?}");
+        assert!(tabs.iter().any(|(k, _)| k == "notepadplusplus"), "a recent idle conversation keeps its tab: {tabs:?}");
+        crate::workflow::tests::render(&mut app, "console-jobs-narrow", 1100, 700);
     }
 
     #[test]

@@ -389,13 +389,50 @@ fn find_open_pull_request(root: &Path, repo: &Repo, gh_exe: &Path, branch: &str)
 /// Lists Studio pull requests with their checks, comments and reviews. Merged
 /// requests are included so the caller can retire their Development copies.
 /// The caller should run this off the UI thread because `gh` contacts GitHub.
+///
+/// Open requests are read with their checks and activity; merged ones only
+/// with what retiring needs. One query for both timed out on GitHub's side
+/// (HTTP 502) once a repository had a few dozen pull requests.
 pub fn pull_requests(root: &Path, repo: &Repo, gh_exe: &Path) -> Result<Vec<PullRequestStatus>> {
-    let fields = "number,title,body,url,headRefName,state,mergedAt,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,updatedAt";
-    let out = gh_output(root, gh_exe, &["pr", "list", "--repo", repo_slug(repo), "--state", "all", "--limit", "100", "--json", fields])?;
+    const OPEN: &str = "number,title,body,url,headRefName,state,mergedAt,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,updatedAt";
+    const MERGED: &str = "number,title,body,url,headRefName,state,mergedAt,updatedAt";
+    let mut prs = list_pull_requests(root, repo, gh_exe, "open", OPEN)?;
+    prs.extend(list_pull_requests(root, repo, gh_exe, "merged", MERGED)?);
+    Ok(prs)
+}
+
+/// One `gh pr list` query, retried once when GitHub answers with a server error.
+fn list_pull_requests(root: &Path, repo: &Repo, gh_exe: &Path, state: &str, fields: &str) -> Result<Vec<PullRequestStatus>> {
+    let args = ["pr", "list", "--repo", repo_slug(repo), "--state", state, "--limit", "100", "--json", fields];
+    let mut out = gh_output(root, gh_exe, &args)?;
+    if !out.success && is_server_error(&last_line(&out)) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        out = gh_output(root, gh_exe, &args)?;
+    }
     if !out.success {
-        bail!("GitHub pull requests could not be refreshed: {}", last_line(&out));
+        let line = last_line(&out);
+        if is_server_error(&line) {
+            bail!("GitHub had a server error, so the pull requests could not be refreshed. Your sign-in is fine; try Refresh again in a minute. ({line})");
+        }
+        bail!("GitHub pull requests could not be refreshed: {line}");
     }
     parse_pull_requests(&out.stdout)
+}
+
+/// Closes pull request `number` without merging it and deletes its branch on GitHub.
+/// The caller should run this off the UI thread because `gh` contacts GitHub.
+pub fn close_pull_request(root: &Path, repo: &Repo, gh_exe: &Path, number: u64) -> Result<()> {
+    let n = number.to_string();
+    let out = gh_output(root, gh_exe, &["pr", "close", &n, "--repo", repo_slug(repo), "--delete-branch", "--comment", "Closed from Yardstick Development Studio."])?;
+    if !out.success {
+        bail!("GitHub could not close pull request #{number}: {}", last_line(&out));
+    }
+    Ok(())
+}
+
+/// gh's report of an HTTP 5xx from GitHub (`HTTP 502: 502 Bad Gateway (…)`).
+fn is_server_error(line: &str) -> bool {
+    line.contains("HTTP 5") || ["Bad Gateway", "Service Unavailable", "Gateway Timeout"].iter().any(|s| line.contains(s))
 }
 
 fn parse_pull_requests(json: &str) -> Result<Vec<PullRequestStatus>> {

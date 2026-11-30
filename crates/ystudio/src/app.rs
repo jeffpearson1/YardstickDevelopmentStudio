@@ -1151,8 +1151,12 @@ impl StudioApp {
             j.proc.poll();
         }
         let finished: Vec<u64> = self.jobs.iter().filter(|j| !j.handled && !j.proc.is_running()).map(|j| j.id).collect();
+        let any_finished = !finished.is_empty();
         for id in finished {
             self.on_job_finished(id);
+        }
+        if any_finished {
+            self.prune_jobs();
         }
         self.poll_scan();
         self.poll_git_status();
@@ -1192,6 +1196,7 @@ impl StudioApp {
         let started = self.jobs[idx].started_sys;
         let text = self.jobs[idx].proc.report_text();
         let kind = self.jobs[idx].kind.clone();
+        views::chat::record_job(self, id);
         // An agent turn's reply, edits and question go into its recipe's conversation.
         let mut turn = views::chat::TurnEnd::default();
         let mut agent_changes = Vec::new();
@@ -1680,42 +1685,111 @@ impl StudioApp {
         });
     }
 
+    /// The console: a list of jobs on the left (running ones first, in the
+    /// order they started; then finished ones, newest first) and the selected
+    /// job's log beside it.
     fn console(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Jobs").semibold());
-            let mut select = None;
-            for j in self.jobs.iter().rev().take(12) {
-                let icon = if j.proc.is_running() {
-                    "\u{F16A}"
-                } else if j.proc.succeeded() {
-                    "\u{E930}"
-                } else {
-                    "\u{EA39}"
-                };
-                let selected = self.console_job == Some(j.id);
-                let credits = self.usage_by_job.get(&j.id).map(|u| format!(" · {:.1} cr", u.credits)).unwrap_or_default();
-                if ui.selectable_label(selected, format!("{icon} {}{credits}", j.proc.spec.label)).clicked() {
-                    select = Some(j.id);
-                }
-            }
-            if select.is_some() {
-                self.console_job = select;
-            }
-            if self.jobs.iter().any(|j| !j.proc.is_running()) && ui.small_button("Clear finished").clicked() {
-                self.jobs.retain(|j| j.proc.is_running());
-                if self.console_job.is_some_and(|id| self.job(id).is_none()) {
-                    self.console_job = self.jobs.last().map(|j| j.id);
-                }
+        let order = self.console_order();
+        if self.console_job.is_none_or(|id| self.job(id).is_none()) {
+            self.console_job = order.first().copied();
+        }
+        // Ctrl+PageUp / Ctrl+PageDown step through the list, as in VS Code's terminals.
+        let step = ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::CTRL, egui::Key::PageUp) {
+                -1
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::PageDown) {
+                1
+            } else {
+                0
             }
         });
-        ui.separator();
-        let Some(id) = self.console_job else {
-            ui.weak("No jobs yet. Harness runs, agent sessions, clones and publishes stream their output here.");
-            return;
-        };
-        if let Some(job) = self.job_mut(id) {
-            job_log(ui, &mut job.proc, "console");
+        if step != 0 && !order.is_empty() {
+            let at = self.console_job.and_then(|id| order.iter().position(|&o| o == id)).unwrap_or(0) as i64;
+            let next = (at + step).rem_euclid(order.len() as i64) as usize;
+            self.console_job = Some(order[next]);
         }
+        egui::Panel::left("console-jobs")
+            .resizable(true)
+            .default_size(230.0)
+            .size_range(160.0..=360.0)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 4, right: 8, top: 4, bottom: 4 }))
+            .show(ui, |ui| self.console_list(ui, &order));
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ui, |ui| {
+            let Some(id) = self.console_job else {
+                ui.add_space(8.0);
+                ui.weak("No jobs yet. Harness runs, agent sessions, clones and publishes stream their output here.");
+                return;
+            };
+            if let Some(job) = self.job_mut(id) {
+                ui.label(RichText::new(&job.proc.spec.label).semibold());
+                job_log(ui, &mut job.proc, "console");
+            }
+        });
+    }
+
+    /// Jobs in the console's order: running ones by start, then finished ones newest first.
+    fn console_order(&self) -> Vec<u64> {
+        let running = self.jobs.iter().filter(|j| j.proc.is_running()).map(|j| j.id);
+        let finished = self.jobs.iter().rev().filter(|j| !j.proc.is_running()).map(|j| j.id);
+        running.chain(finished).collect()
+    }
+
+    fn console_list(&mut self, ui: &mut Ui, order: &[u64]) {
+        let running = order.iter().filter(|&&id| self.job(id).is_some_and(|j| j.proc.is_running())).count();
+        let mut select = None;
+        let mut clear = false;
+        egui::ScrollArea::vertical().id_salt("console-jobs-scroll").auto_shrink(false).show(ui, |ui| {
+            if order.is_empty() {
+                console_heading(ui, "No jobs");
+            }
+            for (n, &id) in order.iter().enumerate() {
+                let Some(j) = self.job(id) else { continue };
+                if n == 0 && running > 0 {
+                    console_heading(ui, "Running");
+                } else if n == running {
+                    if n > 0 {
+                        ui.add_space(4.0);
+                    }
+                    console_heading(ui, "Finished");
+                }
+                let status = job_status(&j.proc);
+                let detail = match self.usage_by_job.get(&id) {
+                    Some(u) => format!("{} · {:.1} cr", fmt_duration(j.proc.elapsed()), u.credits),
+                    None => fmt_duration(j.proc.elapsed()),
+                };
+                if console_row(ui, status, &j.proc.spec.label, &detail, self.console_job == Some(id)).clicked() {
+                    select = Some(id);
+                }
+            }
+            if order.len() > running {
+                ui.add_space(4.0);
+                clear = ui.add(egui::Button::new(RichText::new("Clear finished").small()).frame_when_inactive(false)).clicked();
+            }
+        });
+        if select.is_some() {
+            self.console_job = select;
+        }
+        if clear {
+            self.jobs.retain(|j| j.proc.is_running());
+            let keep: std::collections::HashSet<u64> = self.jobs.iter().map(|j| j.id).collect();
+            self.usage_by_job.retain(|id, _| keep.contains(id));
+            if self.console_job.is_some_and(|id| self.job(id).is_none()) {
+                self.console_job = self.jobs.first().map(|j| j.id);
+            }
+        }
+    }
+
+    /// Drops finished jobs beyond the newest [`KEEP_FINISHED`], except the one
+    /// the console shows. A recipe's jobs are also kept in its conversation.
+    fn prune_jobs(&mut self) {
+        let finished: Vec<u64> = self.jobs.iter().filter(|j| j.handled && !j.proc.is_running()).map(|j| j.id).collect();
+        if finished.len() <= KEEP_FINISHED {
+            return;
+        }
+        let drop: std::collections::HashSet<u64> =
+            finished[..finished.len() - KEEP_FINISHED].iter().copied().filter(|&id| Some(id) != self.console_job).collect();
+        self.jobs.retain(|j| !drop.contains(&j.id));
+        self.usage_by_job.retain(|id, _| !drop.contains(id));
     }
 
     fn pending_modal(&mut self, ctx: &egui::Context) {
@@ -1755,12 +1829,69 @@ impl StudioApp {
     }
 }
 
+/// Finished jobs the console keeps; older ones are dropped as new ones finish.
+const KEEP_FINISHED: usize = 10;
+
+/// A job's state as one of the Studio's status dots.
+pub fn job_status(proc: &RunningProcess) -> ystudio_core::chat::Status {
+    use ystudio_core::chat::Status;
+    if proc.is_running() {
+        Status::Working
+    } else if proc.succeeded() {
+        Status::Complete
+    } else if proc.cancelled {
+        Status::Idle
+    } else {
+        Status::Failed
+    }
+}
+
+fn console_heading(ui: &mut Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).small().weak());
+}
+
+/// One job in the console's list: its status dot, name and time, selectable.
+fn console_row(ui: &mut Ui, status: ystudio_core::chat::Status, label: &str, detail: &str, selected: bool) -> egui::Response {
+    let p = theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("{label}, {}", status.label().to_lowercase())));
+    if ui.is_rect_visible(rect) {
+        let back = rect.shrink2(egui::vec2(0.0, 1.0));
+        if selected {
+            ui.painter().rect_filled(back, 4, p.subtle_hover);
+            let pill = egui::Rect::from_center_size(egui::pos2(back.left() + 1.5, back.center().y), egui::vec2(3.0, 14.0));
+            ui.painter().rect_filled(pill, 1.5, p.accent);
+        } else if resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(back, 4, p.subtle_pressed);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(back, 4, p.subtle_hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(back, 4, egui::Stroke::new(2.0, p.text), egui::StrokeKind::Inside);
+        }
+        theme::paint_status_dot(ui, egui::pos2(rect.left() + 14.0, rect.center().y), status);
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let detail = ui.painter().layout_no_wrap(detail.to_string(), small, p.text_secondary);
+        let detail_x = rect.right() - 6.0 - detail.size().x;
+        let name_width = (detail_x - 8.0 - (rect.left() + 26.0)).max(20.0);
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), body, ui.visuals().text_color());
+        job.wrap = egui::text::TextWrapping::truncate_at_width(name_width);
+        let name = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(rect.left() + 26.0, rect.center().y - name.size().y / 2.0), name, ui.visuals().text_color());
+        ui.painter().galley(egui::pos2(detail_x, rect.center().y - detail.size().y / 2.0), detail, p.text_secondary);
+    }
+    resp.on_hover_text(format!("{label} · {}", status.label()))
+}
+
 /// Renders a process log with cancel/copy controls. Shared by the console,
 /// Test Bench and Agent views.
 pub fn job_log(ui: &mut Ui, proc: &mut RunningProcess, salt: &str) {
     ui.horizontal_wrapped(|ui| {
         if proc.is_running() {
-            ui.spinner();
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+            theme::paint_status_dot(ui, dot.center(), ystudio_core::chat::Status::Working);
             ui.label(format!("Running {}", fmt_duration(proc.elapsed())));
             if ui.button("\u{E71A}  Cancel").clicked() {
                 proc.cancel();

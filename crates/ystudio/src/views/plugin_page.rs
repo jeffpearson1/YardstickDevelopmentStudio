@@ -97,6 +97,8 @@ pub struct PageState {
     row_folders: HashMap<String, PathBuf>,
     /// What the latest agent run changed, by work item.
     agent_changes: HashMap<PathBuf, Vec<Change>>,
+    /// The work item waiting for "Delete?" to be confirmed.
+    deleting: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -885,12 +887,24 @@ fn workitems(app: &mut StudioApp, ui: &mut Ui, c: &Ctx, root: &Path) {
             }
             let total = m.pipeline().len();
             let mut pick = None;
+            let mut delete = None;
             for item in &page.items {
                 let selected = page.selected.as_ref() == Some(&item.dir);
                 let title = if item.meta.title.is_empty() { item.name() } else { item.meta.title.clone() };
-                if ui.selectable_label(selected, RichText::new(title).semibold()).clicked() {
+                let running = item.meta.steps.values().any(|s| s.state == StepState::Running);
+                let row = ui.selectable_label(selected, RichText::new(title).semibold());
+                if row.clicked() {
                     pick = Some(item.dir.clone());
                 }
+                row.context_menu(|ui| {
+                    if ui.add_enabled(!running, egui::Button::new(format!("{}  Delete…", theme::icon::DELETE)))
+                        .on_disabled_hover_text("Wait for the running step to finish, or cancel it in the console.")
+                        .clicked()
+                    {
+                        delete = Some(item.dir.clone());
+                        ui.close();
+                    }
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     ui.label(RichText::new(item.name()).small().weak());
@@ -913,6 +927,9 @@ fn workitems(app: &mut StudioApp, ui: &mut Ui, c: &Ctx, root: &Path) {
             if pick.is_some() {
                 page.selected = pick;
                 page.panels = None;
+            }
+            if delete.is_some() {
+                page.deleting = delete;
             }
         });
     });
@@ -970,6 +987,14 @@ fn item_detail(app: &mut StudioApp, ui: &mut Ui, c: &Ctx, item: &WorkItem) {
                 .clicked()
         {
             back_to_source = true;
+        }
+        let running = job_in(app, &item.dir).is_some();
+        if ui.add_enabled(!running, egui::Button::new(format!("{}  Delete…", theme::icon::DELETE)).small())
+            .on_hover_text(format!("Move this {} to the Recycle Bin", m.page.noun.to_lowercase()))
+            .on_disabled_hover_text("Wait for the running step to finish, or cancel it in the console.")
+            .clicked()
+        {
+            app.plugins.page(&id).deleting = Some(item.dir.clone());
         }
     });
     if back_to_source {
@@ -2126,8 +2151,63 @@ pub fn modals(app: &mut StudioApp, ctx: &egui::Context) {
     let Some(id) = app.plugins.tabs.get(tab as usize).cloned() else { return };
     let Some(c) = context(app, &id) else { return };
     new_item_modal(app, ctx, &c);
+    delete_item_modal(app, ctx, &c);
     import_modal(app, ctx, &c);
     prompt_modal(app, ctx, &c);
+}
+
+/// "Delete this work item?": its folder goes to the Recycle Bin.
+fn delete_item_modal(app: &mut StudioApp, ctx: &egui::Context, c: &Ctx) {
+    let id = c.plugin.manifest.id.clone();
+    let noun = c.plugin.manifest.page.noun.to_lowercase();
+    let Some(dir) = app.plugins.page(&id).deleting.clone() else { return };
+    let item = app.plugins.page(&id).items.iter().find(|i| i.dir == dir).cloned();
+    let Some(item) = item else {
+        app.plugins.page(&id).deleting = None;
+        return;
+    };
+    let title = if item.meta.title.is_empty() { item.name() } else { item.meta.title.clone() };
+    let busy = job_in(app, &dir).is_some();
+    let mut choice = None;
+    egui::Modal::new(egui::Id::unique(("plugin-delete", &id))).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.heading(format!("Delete {title}?"));
+        ui.label(format!("The {noun}'s folder, with its notes, downloads and step results, moves to the Recycle Bin. You can restore it from there."));
+        ui.label(RichText::new(dir.display().to_string()).small().weak());
+        if busy {
+            ui.colored_label(theme::amber(), "A step is running in this folder. Cancel it in the console first.");
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if theme::primary(ui, !busy, format!("{}  Delete", theme::icon::DELETE)).clicked() {
+                choice = Some(true);
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(false);
+            }
+        });
+    });
+    match choice {
+        Some(true) => {
+            let page = app.plugins.page(&id);
+            page.deleting = None;
+            match super::recycle(&dir) {
+                Ok(()) => {
+                    if page.selected.as_ref() == Some(&dir) {
+                        page.selected = None;
+                    }
+                    page.items.retain(|i| i.dir != dir);
+                    page.agent_changes.remove(&dir);
+                    page.panels = None;
+                    app.notify(format!("Moved {title} to the Recycle Bin."));
+                    refresh_activity(app, true);
+                }
+                Err(e) => app.error(format!("{e:#}")),
+            }
+        }
+        Some(false) => app.plugins.page(&id).deleting = None,
+        None => {}
+    }
 }
 
 fn new_item_modal(app: &mut StudioApp, ctx: &egui::Context, c: &Ctx) {

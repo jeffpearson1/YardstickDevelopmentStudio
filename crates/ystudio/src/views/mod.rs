@@ -447,6 +447,37 @@ pub fn open_in_explorer(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+/// Moves a file or folder to the Recycle Bin, so a delete from the Studio can
+/// be undone from Explorer.
+#[cfg(windows)]
+pub fn recycle(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    let path = std::path::absolute(path)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    // A double-NUL-terminated list of one path.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    // SAFETY: an all-zero SHFILEOPSTRUCTW is valid (null handles and strings).
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _;
+    // SAFETY: `op` points at `from`, which outlives the call.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted != 0 {
+        anyhow::bail!("Windows could not move {} to the Recycle Bin (code {code:#x}).", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn recycle(path: &std::path::Path) -> anyhow::Result<()> {
+    if path.is_dir() { std::fs::remove_dir_all(path)? } else if path.exists() { std::fs::remove_file(path)? }
+    Ok(())
+}
+
 /// Opens a file in VS Code if available, otherwise with the default handler.
 pub fn open_external(path: &std::path::Path) {
     if let Some(code) = ystudio_core::process::which("code") {
