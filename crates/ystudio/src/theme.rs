@@ -179,6 +179,21 @@ pub mod icon {
     pub const CLOCK: &str = "\u{E823}";
     /// Segoe Fluent Icons has no hammer; [`super::nav_item`] draws this one.
     pub const HAMMER: &str = "hammer";
+    pub const CHAT: &str = "\u{E8BD}";
+    pub const CLOSE: &str = "\u{E711}";
+    pub const ADD: &str = "\u{E710}";
+    pub const MORE: &str = "\u{E712}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const ERROR: &str = "\u{EA39}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const WARNING: &str = "\u{E7BA}";
+    pub const REMOVE: &str = "\u{E738}";
+    pub const REPAIR: &str = "\u{E90F}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const REFRESH: &str = "\u{E895}";
+    pub const STOP: &str = "\u{E71A}";
+    pub const SEND: &str = "\u{E724}";
+    pub const ATTACH: &str = "\u{E723}";
 }
 
 /// Yardstick brand artwork (assets/branding), embedded in the binary.
@@ -261,6 +276,11 @@ pub const ICONS: &str = "icons";
 
 pub fn semibold_family() -> FontFamily {
     FontFamily::Name(SEMIBOLD.into())
+}
+
+/// Segoe Fluent Icons alone, for a glyph that must not fall back to a text face.
+pub fn icon_family() -> FontFamily {
+    FontFamily::Name(ICONS.into())
 }
 
 /// Fluent uses weight, not colour, for emphasis.
@@ -601,4 +621,108 @@ fn paint_hammer(painter: &egui::Painter, origin: egui::Pos2, color: Color32) {
     painter.add(egui::Shape::closed_line(quad(top, 5.25, 1.75, across, along), stroke));
     let handle = top + along * (1.75 + 5.0);
     painter.add(egui::Shape::closed_line(quad(handle, 5.0, 0.9, along, across), stroke));
+}
+
+/// Whether Windows asks apps to keep motion down ("Animation effects" off in
+/// Accessibility > Visual effects). Read once; a change applies on restart.
+pub fn reduced_motion() -> bool {
+    static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REDUCED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+            let mut on: i32 = 1;
+            // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer it is given.
+            let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+            ok != 0 && on == 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// The colour of a conversation's status dot.
+pub fn chat_status_color(status: ystudio_core::chat::Status) -> Color32 {
+    use ystudio_core::chat::Status;
+    let p = palette();
+    match status {
+        Status::NeedsInput => p.caution,
+        Status::Failed => p.critical,
+        Status::Working => p.accent,
+        Status::Complete => p.success,
+        Status::Queued | Status::Idle => p.neutral,
+    }
+}
+
+/// Paints a status dot centred on `c`. The shape carries the state as well as
+/// the colour: a spinning arc while working, a hollow ring while queued, a
+/// solid dot when done, and an outer ring (the halo) on the two states that
+/// need the user, so failed and complete differ by more than red and green.
+pub fn paint_status_dot(ui: &Ui, c: egui::Pos2, status: ystudio_core::chat::Status) {
+    use ystudio_core::chat::Status;
+    let color = chat_status_color(status);
+    let painter = ui.painter();
+    const R: f32 = 4.0;
+    match status {
+        Status::Working if reduced_motion() => {
+            // Still: a ring, half filled.
+            painter.circle_stroke(c, R, Stroke::new(1.5, color));
+            let half: Vec<egui::Pos2> = (0..=12).map(|i| {
+                let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 12.0;
+                c + vec2(a.cos(), a.sin()) * R
+            }).collect();
+            painter.add(egui::Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        Status::Working => {
+            let t = ui.input(|i| i.time) as f32;
+            let start = t * std::f32::consts::TAU;
+            let arc: Vec<egui::Pos2> = (0..=20).map(|i| {
+                let a = start + std::f32::consts::TAU * 0.75 * i as f32 / 20.0;
+                c + vec2(a.cos(), a.sin()) * (R + 0.5)
+            }).collect();
+            painter.add(egui::Shape::line(arc, Stroke::new(2.0, color)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        Status::Queued => {
+            painter.circle_stroke(c, R - 0.5, Stroke::new(1.5, color));
+        }
+        Status::Idle => {
+            painter.circle_filled(c, R - 1.0, color.gamma_multiply(0.6));
+        }
+        _ => {
+            painter.circle_filled(c, R, color);
+        }
+    }
+    if status.wants_attention() {
+        painter.circle_stroke(c, R + 3.0, Stroke::new(1.5, color.gamma_multiply(0.55)));
+    }
+}
+
+/// A clickable status dot with no text: its name and state are the tooltip and
+/// what a screen reader announces. `selected` draws a short accent underline,
+/// like a selected pivot.
+pub fn status_dot(ui: &mut Ui, status: ystudio_core::chat::Status, selected: bool, name: &str) -> Response {
+    let p = palette();
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 26.0), egui::Sense::click());
+    let spoken = format!("{name}, {}", status.label().to_lowercase());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &spoken));
+    if ui.is_rect_visible(rect) {
+        let back = rect.shrink2(vec2(1.0, 2.0));
+        if resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(back, 4, p.subtle_pressed);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(back, 4, p.subtle_hover);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(back, 4, Stroke::new(2.0, p.text), egui::StrokeKind::Inside);
+        }
+        paint_status_dot(ui, rect.center() - vec2(0.0, 1.0), status);
+        if selected {
+            let bar = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 2.5), vec2(12.0, 3.0));
+            ui.painter().rect_filled(bar, 1.5, p.accent);
+        }
+    }
+    resp.on_hover_text(format!("{name} · {}", status.label()))
 }

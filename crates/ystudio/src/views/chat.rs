@@ -1,0 +1,1080 @@
+//! The agent chat: a panel docked on the right of every page, one conversation
+//! per recipe. Every agent edit to a recipe is a turn in its conversation, whether
+//! the user typed it, chose Fix/Review/Update, or Recipe Builder's test-and-repair
+//! loop asked for it. Turns run hands-off: edits apply, checks follow, and a
+//! conversation stops for the user only when the agent asks, a live test needs
+//! consent, or repairs give up.
+//!
+//! The conversations themselves (threads, sessions, outcomes, saving) live in
+//! `ystudio_core::chat`; this module ties them to the Studio's jobs and draws them.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
+use eframe::egui::{self, RichText, Ui, vec2};
+use egui_commonmark::CommonMarkViewer;
+use ystudio_core::agent::{AgentTask, Change};
+use ystudio_core::chat::{self, Check, Detail, Outcome, Role, Status, Store, Thread};
+use ystudio_core::process::{ProcessSpec, Stream};
+
+use crate::app::{Step, StepState, StudioApp, View};
+use crate::theme::{self, FluentText as _};
+
+/// Wider windows dock the panel beside the page; narrower ones float it over the
+/// page, so Recipe Builder's list and table keep their room.
+pub const DOCK_MIN_WIDTH: f32 = 1400.0;
+const PANEL_WIDTH: f32 = 400.0;
+/// Messages drawn before "Show earlier messages".
+const SHOWN_MESSAGES: usize = 60;
+const COMPOSER_ID: &str = "chat-composer";
+
+/// A message waiting for a free agent.
+#[derive(Debug, Clone)]
+pub struct QueuedTurn {
+    pub key: String,
+    pub task: AgentTask,
+    /// Test and repair after the turn (an explicit Fix/Update task).
+    pub tests: bool,
+}
+
+#[derive(Default)]
+pub struct ChatState {
+    pub open: bool,
+    /// The open workspace's conversations, most recently updated first.
+    pub threads: Vec<Thread>,
+    /// The workspace `threads` were loaded for.
+    loaded: Option<PathBuf>,
+    /// The conversation shown. It may not exist yet: one is saved only once
+    /// something is said in it.
+    pub selected: Option<String>,
+    /// The open recipe the panel last followed.
+    followed: Option<String>,
+    /// Agent jobs and the conversation each is a turn of.
+    jobs: HashMap<u64, String>,
+    pub queue: VecDeque<QueuedTurn>,
+    /// Show each turn's thinking and tool calls in full.
+    pub narration: bool,
+    /// How many older messages the user asked to see.
+    earlier: usize,
+    focus_composer: bool,
+}
+
+/// Who asked for a turn, for the line the transcript shows above it. The
+/// user's own messages are recorded when they send them.
+pub enum Said {
+    Nothing,
+    Studio(String),
+}
+
+/// What a finished turn did, for the caller deciding whether checks follow.
+#[derive(Debug, Default)]
+pub struct TurnEnd {
+    /// Development recipe files the turn created or changed (lower-case ids).
+    pub changed: Vec<String>,
+}
+
+impl TurnEnd {
+    pub fn changed_recipe(&self, id: &str) -> bool {
+        self.changed.iter().any(|c| c.eq_ignore_ascii_case(id))
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+/// Loads the open workspace's conversations when the workspace changes.
+fn sync(app: &mut StudioApp) {
+    let root = app.ws.as_ref().map(|w| w.root.clone());
+    if app.chat.loaded.as_ref().map(|p| ystudio_core::normalize_path(p)) == root.as_ref().map(|p| ystudio_core::normalize_path(p)) {
+        return;
+    }
+    app.chat.threads = root.as_ref().map(|r| Store::for_workspace(r).load_all()).unwrap_or_default();
+    app.chat.loaded = root;
+    app.chat.selected = None;
+    app.chat.followed = None;
+    app.chat.queue.clear();
+}
+
+fn store(app: &StudioApp) -> Option<Store> {
+    app.ws.as_ref().map(|w| Store::for_workspace(&w.root))
+}
+
+fn index(app: &StudioApp, key: &str) -> Option<usize> {
+    app.chat.threads.iter().position(|t| t.key == key)
+}
+
+/// The conversation for `recipe` (or the selected unattached one), created if needed.
+fn ensure(app: &mut StudioApp, key: &str, recipe: Option<&str>) -> usize {
+    if let Some(i) = index(app, key) {
+        return i;
+    }
+    let t = match recipe {
+        Some(id) => Thread::for_recipe(id),
+        None => {
+            let mut t = Thread::unattached("New recipe");
+            t.key = key.to_string();
+            t
+        }
+    };
+    app.chat.threads.insert(0, t);
+    0
+}
+
+fn save(app: &mut StudioApp, i: usize) {
+    let Some(store) = store(app) else { return };
+    if let Err(e) = store.save(&app.chat.threads[i]) {
+        app.error(format!("Could not save the conversation: {e:#}"));
+    }
+}
+
+/// Adds a message to `key`'s conversation and saves it.
+pub fn say(app: &mut StudioApp, recipe: &str, role: Role, text: impl Into<String>, detail: Detail) {
+    let key = chat::key_for(recipe);
+    let i = ensure(app, &key, Some(recipe));
+    app.chat.threads[i].say(role, text, detail);
+    save(app, i);
+}
+
+fn set_status(app: &mut StudioApp, key: &str, status: Status) {
+    if let Some(i) = index(app, key) {
+        app.chat.threads[i].status = status;
+        save(app, i);
+    }
+}
+
+/// What a conversation's dot shows now: a running or queued turn, or checks in
+/// progress, outrank what was saved.
+pub fn status_of(app: &StudioApp, t: &Thread) -> Status {
+    let running = app.chat.jobs.iter().any(|(j, k)| *k == t.key && app.job(*j).is_some_and(|job| job.proc.is_running()));
+    if running {
+        return Status::Working;
+    }
+    if app.chat.queue.iter().any(|q| q.key == t.key) {
+        return Status::Queued;
+    }
+    if t.recipe.as_deref().is_some_and(|id| crate::workflow::testing(app, id)) {
+        return Status::Working;
+    }
+    t.status
+}
+
+/// The running turn of `key`, if any.
+fn running_job(app: &StudioApp, key: &str) -> Option<u64> {
+    app.chat.jobs.iter().filter(|(_, k)| *k == key).map(|(j, _)| *j).filter(|j| app.job(*j).is_some_and(|job| job.proc.is_running())).max()
+}
+
+/// The conversations that have a dot, in the order they are listed: needs
+/// input first, then failed, working, queued, complete; newest first within each.
+pub fn dots(app: &StudioApp) -> Vec<(String, String, Status)> {
+    let mut v: Vec<(String, String, Status, u64)> = app.chat.threads.iter()
+        .map(|t| (t.key.clone(), t.title.clone(), status_of(app, t), t.updated))
+        .filter(|(k, _, s, _)| *s != Status::Idle || app.chat.selected.as_deref() == Some(k.as_str()))
+        .collect();
+    v.sort_by(|a, b| a.2.cmp(&b.2).then(b.3.cmp(&a.3)));
+    v.into_iter().map(|(k, t, s, _)| (k, t, s)).collect()
+}
+
+/// Opens the panel on `recipe`'s conversation.
+pub fn open_for(app: &mut StudioApp, recipe: &str) {
+    app.chat.open = true;
+    app.chat.selected = Some(chat::key_for(recipe));
+    app.chat.followed = Some(chat::key_for(recipe));
+    app.chat.earlier = 0;
+    app.chat.focus_composer = true;
+}
+
+/// Opens `recipe`'s conversation with failure evidence attached, ready to send as a Fix.
+pub fn attach_evidence(app: &mut StudioApp, recipe: &str, evidence: String) {
+    app.agent.prepare_fix(recipe, evidence);
+    open_for(app, recipe);
+}
+
+/// A recipe was renamed: its conversation follows.
+pub fn rename(app: &mut StudioApp, old: &str, new: &str) {
+    let old_key = chat::key_for(old);
+    if let Some(i) = index(app, &old_key) {
+        app.chat.threads[i].attach(new);
+        if let Some(store) = store(app) {
+            let _ = store.remove(&old_key);
+        }
+        save(app, i);
+    }
+    let new_key = chat::key_for(new);
+    for key in app.chat.jobs.values_mut().chain(app.chat.queue.iter_mut().map(|q| &mut q.key)).chain(app.chat.selected.iter_mut()) {
+        if *key == old_key {
+            *key = new_key.clone();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- turns
+
+/// Records who asked for a turn, plans it in the recipe's conversation (a new
+/// session or the next message in the saved one) and builds the agent command.
+/// Returns the command and the conversation's key; [`bind`] the started job to it.
+pub fn prepare_turn(app: &mut StudioApp, task: &AgentTask, said: Said, options: ystudio_core::agent::AgentOptions) -> anyhow::Result<(ProcessSpec, String)> {
+    sync(app);
+    let Some(ws) = app.ws.clone() else { anyhow::bail!("Open a development workspace before starting the agent.") };
+    let recipe = task.recipe_id();
+    let key = match &recipe {
+        Some(id) => chat::key_for(id),
+        None => app.chat.selected.clone().filter(|k| k.starts_with("new-")).unwrap_or_else(|| Thread::unattached("").key),
+    };
+    let i = ensure(app, &key, recipe.as_deref());
+    if let Said::Studio(text) = said {
+        app.chat.threads[i].say(Role::Studio, text, Detail::None);
+    }
+    let backend = app.settings.agent_backend;
+    let plan = app.chat.threads[i].plan_turn(&ws, &app.settings.production_paths, backend, task, options);
+    save(app, i);
+    let spec = chat::turn_command(&ws, backend, &app.settings.agent_model, task, options, &plan)?;
+    Ok((spec, key))
+}
+
+/// Ties a started agent job to its conversation (or records that it did not start).
+pub fn bind(app: &mut StudioApp, key: &str, job: Option<u64>) {
+    match job {
+        Some(j) => {
+            app.chat.jobs.insert(j, key.to_string());
+            set_status(app, key, Status::Working);
+        }
+        None => {
+            if let Some(i) = index(app, key) {
+                app.chat.threads[i].say(Role::Studio, "The agent could not be started; see the status bar.", Detail::Error);
+                app.chat.threads[i].status = Status::Failed;
+                save(app, i);
+            }
+        }
+    }
+}
+
+/// A turn's job ended: its reply, edits and question go into the conversation,
+/// and the conversation's status follows from how it ended.
+pub fn turn_finished(app: &mut StudioApp, job: u64, changes: &[Change], ok: bool, cancelled: bool) -> TurnEnd {
+    let mut end = TurnEnd::default();
+    let Some(ws) = app.ws.clone() else { return end };
+    for c in changes.iter().filter(|c| !matches!(c, Change::Removed(_))) {
+        let p = c.path();
+        let in_dev = p.parent().is_some_and(|d| ystudio_core::same_path(d, &ws.layout.development_recipes));
+        if in_dev
+            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("yaml"))
+            && let Some(stem) = p.file_stem()
+        {
+            end.changed.push(stem.to_string_lossy().to_lowercase());
+        }
+    }
+    let Some(key) = app.chat.jobs.get(&job).cloned() else { return end };
+    let Some(j) = app.job(job) else { return end };
+    let lines = j.proc.lines.clone();
+    let report = j.proc.report_text();
+    let Some(i) = index(app, &key) else { return end };
+    let outcome = chat::outcome(&lines, ok, cancelled);
+    let t = &mut app.chat.threads[i];
+    t.turn_started(&lines);
+    if !outcome.reply.trim().is_empty() {
+        t.say(Role::Agent, outcome.reply.clone(), Detail::None);
+    }
+    if !changes.is_empty() {
+        let files = changes.iter().map(|c| {
+            let rel = c.path().strip_prefix(&ws.root).unwrap_or(c.path()).display().to_string();
+            match c { Change::Added(_) => format!("+ {rel}"), Change::Modified(_) => rel, Change::Removed(_) => format!("- {rel}") }
+        }).collect();
+        t.say(Role::Studio, "", Detail::Edits { files });
+    }
+    if let Some(q) = &outcome.question {
+        t.say(Role::Agent, q.clone(), Detail::Question);
+    } else if ystudio_core::agent::needs_approval(&report) {
+        t.say(Role::Studio, crate::workflow::NEEDS_APPROVAL_NOTE, Detail::Question);
+    } else if let Some(why) = ystudio_core::agent::blocked_reason(&report) {
+        t.say(Role::Studio, format!("Blocked: {why}"), Detail::Error);
+    } else if cancelled {
+        t.say(Role::Studio, "Stopped.", Detail::None);
+    } else if outcome.lost_session {
+        t.lose_session();
+        t.say(Role::Studio, "The agent no longer had this conversation's session. Send the message again: it starts a new session with a recap.", Detail::Error);
+    } else if !ok {
+        t.say(Role::Studio, "The agent exited with an error; its log is in the console.", Detail::Error);
+    }
+    t.status = outcome.status;
+    // A new recipe's conversation joins the recipe the agent wrote.
+    if t.recipe.is_none()
+        && let Some(id) = ystudio_core::agent::reported_recipes(&report).into_iter().next()
+        && !app.chat.threads.iter().any(|o| o.key == chat::key_for(&id))
+    {
+        let old = app.chat.threads[i].key.clone();
+        app.chat.threads[i].attach(&id);
+        if let Some(store) = store(app) {
+            let _ = store.remove(&old);
+        }
+        let new = app.chat.threads[i].key.clone();
+        if app.chat.selected.as_deref() == Some(old.as_str()) {
+            app.chat.selected = Some(new.clone());
+        }
+        app.chat.jobs.insert(job, new);
+    }
+    save(app, i);
+    end
+}
+
+/// The round of checks a recipe just went through, from the Test bench's step states.
+fn checks_snapshot(app: &StudioApp, recipe: &str) -> Vec<Check> {
+    Step::ALL.iter().filter_map(|step| {
+        let state = app.bench.steps.get(&(recipe.to_string(), *step))?;
+        let outcome = match state {
+            StepState::Pass => Outcome::Pass,
+            StepState::Warn => Outcome::Warn,
+            StepState::Fail => Outcome::Fail,
+            StepState::Running => Outcome::Running,
+        };
+        Some(Check { name: step.title().to_string(), outcome })
+    }).collect()
+}
+
+/// A failed round goes to a repair agent: the conversation shows the checks and why.
+pub fn repair_starting(app: &mut StudioApp, recipe: &str, attempt: u32, attempts: u32) -> String {
+    let checks = checks_snapshot(app, recipe);
+    if !checks.is_empty() && app.chat.threads.iter().any(|t| t.key == chat::key_for(recipe)) {
+        say(app, recipe, Role::Studio, "", Detail::Checks { checks });
+    }
+    format!("A check failed, so the Studio asked the agent to fix it (test attempt {attempt} of {attempts}).")
+}
+
+/// The test-and-repair loop is done with `recipe`. A pass that skipped the live
+/// test the user wants asks for consent to run it; otherwise the conversation is
+/// complete or failed.
+pub fn checks_done(app: &mut StudioApp, recipe: &str, passed: bool, live_ran: bool, note: &str) {
+    if !app.chat.threads.iter().any(|t| t.key == chat::key_for(recipe)) {
+        return;
+    }
+    let checks = checks_snapshot(app, recipe);
+    if !checks.is_empty() {
+        say(app, recipe, Role::Studio, "", Detail::Checks { checks });
+    }
+    let status = if !passed {
+        say(app, recipe, Role::Studio, note, Detail::Error);
+        Status::Failed
+    } else if !live_ran && app.workflow.options.live {
+        say(app, recipe, Role::Studio, "Safe checks passed. A live install test needs your consent.", Detail::Consent);
+        Status::NeedsInput
+    } else {
+        say(app, recipe, Role::Studio, if live_ran { "Every check passed, including the live install test." } else { "Every check passed." }, Detail::None);
+        Status::Complete
+    };
+    set_status(app, &chat::key_for(recipe), status);
+}
+
+/// Whether a new turn can start now. Only one agent works at a time outside
+/// Recipe Builder's multi-agent runs.
+fn can_start(app: &StudioApp) -> bool {
+    !crate::workflow::busy(app) && app.batch.queue.is_empty() && app.workflow.request.is_none()
+}
+
+/// Starts waiting turns as agents come free. Called every frame.
+pub fn poll(app: &mut StudioApp) {
+    sync(app);
+    follow_open_recipe(app);
+    while !app.chat.queue.is_empty() && can_start(app) {
+        let q = app.chat.queue.pop_front().unwrap();
+        start_now(app, q);
+    }
+}
+
+/// With the panel open, opening another recipe shows its conversation.
+fn follow_open_recipe(app: &mut StudioApp) {
+    let open = app.recipe.as_ref().map(|r| chat::key_for(&r.id));
+    if open.is_some() && open != app.chat.followed {
+        app.chat.followed = open.clone();
+        app.chat.selected = open;
+        app.chat.earlier = 0;
+    }
+}
+
+fn start_now(app: &mut StudioApp, q: QueuedTurn) {
+    let explicit_tests = q.tests && crate::workflow::task_id(&q.task).is_some();
+    if explicit_tests {
+        if app.workflow.options.live {
+            // Live tests need the consent dialog first; it starts the agent.
+            crate::workflow::request(app, crate::workflow::Request::Agent(q.task));
+        } else {
+            let options = app.workflow.options.clone();
+            super::agent::AgentState::start(app, q.task, Some(options));
+        }
+        return;
+    }
+    // A message: safe checks follow only if the recipe changed; the live test
+    // then waits for consent in the conversation.
+    let verification = q.task.recipe_id().filter(|_| q.task.writes()).map(|recipe_id| {
+        let mut options = app.workflow.options.clone();
+        options.live = false;
+        crate::workflow::Verification { recipe_id, options, only_if_changed: true }
+    });
+    super::agent::AgentState::start_with(app, q.task, verification, false);
+}
+
+/// Sends what the user wrote (or chose) as the next turn of the selected conversation.
+fn send(app: &mut StudioApp, key: &str, recipe: Option<String>, task: AgentTask, shown: String, tests: bool) {
+    let i = ensure(app, key, recipe.as_deref());
+    app.chat.threads[i].say(Role::User, shown, Detail::None);
+    if !app.agent.draft.evidence.trim().is_empty() && matches!(task, AgentTask::Fix { .. }) {
+        let lines = app.agent.draft.evidence.lines().count();
+        app.chat.threads[i].say(Role::Studio, format!("Attached evidence ({lines} lines)."), Detail::Evidence { label: "Evidence".into() });
+    }
+    save(app, i);
+    app.agent.draft.clear_prompt();
+    let q = QueuedTurn { key: key.to_string(), task, tests };
+    if can_start(app) {
+        start_now(app, q);
+    } else {
+        app.chat.queue.push_back(q);
+    }
+    app.chat.earlier = 0;
+}
+
+/// The live test a conversation asked consent for: the consent dialog lists it.
+fn run_live_test(app: &mut StudioApp, recipe: &str) {
+    app.workflow.options.live = true;
+    let target = crate::workflow::Target { id: recipe.to_string(), items: Vec::new() };
+    crate::workflow::request(app, crate::workflow::Request::BatchTests(vec![target]));
+}
+
+/// The consent dialog for a conversation's turn was dismissed.
+pub fn not_sent(app: &mut StudioApp, recipe: &str) {
+    if app.chat.threads.iter().any(|t| t.key == chat::key_for(recipe)) {
+        say(app, recipe, Role::Studio, "Not sent: the live-test consent dialog was closed.", Detail::None);
+        set_status(app, &chat::key_for(recipe), Status::Idle);
+    }
+}
+
+fn stop(app: &mut StudioApp, key: &str) {
+    app.chat.queue.retain(|q| q.key != key);
+    if let Some(j) = running_job(app, key)
+        && let Some(job) = app.job_mut(j)
+    {
+        job.proc.cancel();
+    }
+}
+
+fn clear(app: &mut StudioApp, key: &str) {
+    if let Some(i) = index(app, key) {
+        app.chat.threads.remove(i);
+    }
+    if let Some(store) = store(app)
+        && let Err(e) = store.remove(key)
+    {
+        app.error(format!("Could not delete the conversation: {e:#}"));
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// Ctrl+Alt+I shows or hides the panel, as in VS Code.
+pub fn shortcut(app: &mut StudioApp, ctx: &egui::Context) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::I)) {
+        app.chat.open = !app.chat.open;
+        app.chat.focus_composer = app.chat.open;
+    }
+}
+
+/// The status-bar button that shows and hides the panel.
+pub fn toggle(app: &mut StudioApp, ui: &mut Ui) {
+    let resp = ui.selectable_label(app.chat.open, format!("{}  Chat", theme::icon::CHAT))
+        .on_hover_text("Show or hide the agent chat (Ctrl+Alt+I)");
+    if resp.clicked() {
+        app.chat.open = !app.chat.open;
+        app.chat.focus_composer = app.chat.open;
+    }
+}
+
+/// Draws the panel into `layout`'s remaining space: docked beside the page on
+/// wide windows, floating over it on narrow ones.
+pub fn panel(app: &mut StudioApp, ui: &mut Ui) {
+    if !app.chat.open {
+        return;
+    }
+    let p = theme::palette();
+    if ui.ctx().content_rect().width() >= DOCK_MIN_WIDTH {
+        egui::Panel::right("chat")
+            .resizable(true)
+            .default_size(PANEL_WIDTH)
+            .size_range(340.0..=640.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.base).inner_margin(egui::Margin { left: 8, right: 12, top: 8, bottom: 8 }))
+            .show(ui, |ui| body(app, ui));
+    } else {
+        // The whole content area, whatever the page above has used of it.
+        let area = ui.max_rect();
+        let width = PANEL_WIDTH.min(area.width());
+        let rect = egui::Rect::from_min_max(egui::pos2(area.right() - width, area.top()), area.max);
+        let inner = (rect.size() - vec2(20.0, 20.0)).max(vec2(0.0, 0.0));
+        egui::Area::new(egui::Id::unique("chat-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(p.base)
+                    .stroke(egui::Stroke::new(1.0, p.overlay_stroke))
+                    .corner_radius(egui::CornerRadius { nw: 8, sw: 8, ..Default::default() })
+                    .shadow(ui.visuals().window_shadow)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        body(app, ui);
+                    });
+            });
+    }
+}
+
+fn body(app: &mut StudioApp, ui: &mut Ui) {
+    header(app, ui);
+    if app.ws.is_none() {
+        empty_note(ui, "Open a development workspace to work with the agent.");
+        return;
+    }
+    let Some(key) = app.chat.selected.clone() else {
+        empty_note(ui, "Open a recipe, or start a new one with +. Each recipe has its own conversation with the agent.");
+        return;
+    };
+    egui::Panel::bottom("chat-composer-panel")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 }))
+        .show(ui, |ui| composer(app, ui, &key));
+    egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| transcript(app, ui, &key));
+}
+
+fn empty_note(ui: &mut Ui, text: &str) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(280.0);
+        ui.label(RichText::new(text).weak());
+    });
+}
+
+/// A 28 px icon button that shows its frame only when hovered, like a title-bar button.
+fn icon_button(glyph: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(glyph.to_string()).family(theme::icon_family()).size(14.0))
+        .frame_when_inactive(false)
+        .min_size(vec2(28.0, 28.0))
+}
+
+/// One row: the conversations' dots (or the panel's name when there are none)
+/// and the panel's actions; under it, the selected conversation's recipe.
+fn header(app: &mut StudioApp, ui: &mut Ui) {
+    let dots = dots(app);
+    let key = app.chat.selected.clone();
+    let thread = key.as_ref().and_then(|k| app.chat.threads.iter().find(|t| &t.key == k));
+    let has_thread = thread.is_some_and(|t| !t.messages.is_empty());
+    let working = thread.is_some_and(|t| status_of(app, t).is_active());
+    let recipe = thread.and_then(|t| t.recipe.clone()).or_else(|| key.clone().filter(|k| !k.starts_with("new-")));
+    let mut pick = None;
+    let mut new = false;
+    let mut close = false;
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let actions_width = 3.0 * 30.0;
+        if dots.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Chat").semibold());
+        } else {
+            egui::ScrollArea::horizontal().id_salt("chat-dots").max_width((ui.available_width() - actions_width).max(40.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (k, title, status) in &dots {
+                        let selected = key.as_deref() == Some(k.as_str());
+                        if theme::status_dot(ui, *status, selected, title).clicked() {
+                            pick = Some(k.clone());
+                        }
+                    }
+                });
+            });
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if ui.add(icon_button(theme::icon::CLOSE)).on_hover_text("Hide the chat (Ctrl+Alt+I)").clicked() {
+                close = true;
+            }
+            if ui.add_enabled(app.writable(), icon_button(theme::icon::ADD)).on_hover_text("New conversation for a new recipe").clicked() {
+                new = true;
+            }
+            egui::containers::menu::MenuButton::from_button(icon_button(theme::icon::MORE))
+                .ui(ui, |ui| {
+                    ui.checkbox(&mut app.chat.narration, "Show thinking and tool calls");
+                    super::agent::history_menu(app, ui, recipe.as_deref().unwrap_or_default());
+                    if ui.add_enabled(has_thread, egui::Button::new("Copy conversation")).clicked() {
+                        action = Some("copy");
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_thread && !working, egui::Button::new("Clear conversation"))
+                        .on_hover_text("Deletes this conversation. The next message starts a new agent session.").clicked()
+                    {
+                        action = Some("clear");
+                        ui.close();
+                    }
+                })
+                .0
+                .on_hover_text("More");
+        });
+    });
+    if let Some(k) = pick {
+        app.chat.selected = Some(k);
+        app.chat.earlier = 0;
+        app.chat.focus_composer = true;
+    }
+    if new {
+        let t = Thread::unattached("New recipe");
+        app.chat.selected = Some(t.key.clone());
+        app.chat.threads.insert(0, t);
+        app.chat.focus_composer = true;
+    }
+    if close {
+        app.chat.open = false;
+    }
+    if let Some(k) = &key {
+        match action {
+            Some("copy") => {
+                if let Some(t) = app.chat.threads.iter().find(|t| &t.key == k) {
+                    let text = transcript_text(t);
+                    ui.ctx().copy_text(text);
+                    app.notify("Copied the conversation.");
+                }
+            }
+            Some("clear") => clear(app, k),
+            _ => {}
+        }
+    }
+    title(app, ui);
+    ui.add_space(2.0);
+    ui.separator();
+}
+
+/// The selected conversation's recipe, a link back to it.
+fn title(app: &mut StudioApp, ui: &mut Ui) {
+    let Some(key) = app.chat.selected.clone() else { return };
+    let thread = app.chat.threads.iter().find(|t| t.key == key);
+    let recipe = thread.and_then(|t| t.recipe.clone()).or_else(|| (!key.starts_with("new-")).then(|| key.clone()));
+    let open_id = app.recipe.as_ref().map(|r| r.id.clone()).filter(|id| chat::key_for(id) == key);
+    let shown = open_id.or(recipe.clone()).unwrap_or_else(|| "New recipe".into());
+    ui.add_space(2.0);
+    let clicked = ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        let name = RichText::new(&shown).size(16.0).semibold();
+        match &recipe {
+            Some(_) => ui.add(egui::Label::new(name).sense(egui::Sense::click())).on_hover_text("Open this recipe").on_hover_cursor(egui::CursorIcon::PointingHand).clicked(),
+            None => {
+                ui.label(name);
+                false
+            }
+        }
+    }).inner;
+    if clicked && let Some(id) = recipe
+        && app.open_recipe_by_id(&id)
+        && !matches!(app.view, View::Designer | View::Editor | View::TestBench | View::Icons)
+    {
+        app.view = View::Designer;
+    }
+}
+
+/// The conversation as plain text, for the clipboard.
+fn transcript_text(t: &Thread) -> String {
+    t.messages.iter().map(|m| {
+        let who = match m.role { Role::User => "You", Role::Agent => "Agent", Role::Studio => "Studio" };
+        let body = match &m.detail {
+            Detail::Edits { files } => format!("Edited {}", files.join(", ")),
+            Detail::Checks { checks } => checks.iter().map(|c| format!("{} {:?}", c.name, c.outcome)).collect::<Vec<_>>().join(" · "),
+            _ => m.text.clone(),
+        };
+        format!("{who}: {body}")
+    }).collect::<Vec<_>>().join("\n\n")
+}
+
+fn transcript(app: &mut StudioApp, ui: &mut Ui, key: &str) {
+    let i = index(app, key);
+    let recipe = i.and_then(|i| app.chat.threads[i].recipe.clone()).or_else(|| (!key.starts_with("new-")).then(|| key.to_string()));
+    let job = running_job(app, key);
+    let testing = recipe.as_deref().is_some_and(|id| crate::workflow::testing(app, id));
+    let queued = app.chat.queue.iter().any(|q| q.key == key);
+    let mut actions: Vec<(&'static str, String)> = Vec::new();
+    egui::ScrollArea::vertical().id_salt(("chat-transcript", key)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let Some(i) = i.filter(|i| !app.chat.threads[*i].messages.is_empty()) else {
+            if job.is_none() && !queued {
+                let text = match &recipe {
+                    Some(id) => format!("Tell the agent what to change in {id}, or use Fix, Review or Update. Its edits are checked automatically."),
+                    None => "Describe the app to package. The agent researches it and writes a new recipe.".to_string(),
+                };
+                empty_note(ui, &text);
+            }
+            if queued {
+                waiting_row(ui);
+            }
+            if let Some(j) = job {
+                working(app, ui, j);
+            }
+            return;
+        };
+        let total = app.chat.threads[i].messages.len();
+        let shown = (SHOWN_MESSAGES + app.chat.earlier).min(total);
+        if shown < total && ui.small_button(format!("Show earlier messages ({})", total - shown)).clicked() {
+            app.chat.earlier += SHOWN_MESSAGES;
+        }
+        let messages: Vec<chat::Message> = app.chat.threads[i].messages[total - shown..].to_vec();
+        let open = app.chat.threads[i].status == Status::NeedsInput && job.is_none();
+        let last = messages.len().saturating_sub(1);
+        for (n, m) in messages.iter().enumerate() {
+            message(app, ui, m, open && n == last, &mut actions);
+            ui.add_space(8.0);
+        }
+        if queued {
+            waiting_row(ui);
+        }
+        if let Some(j) = job {
+            working(app, ui, j);
+        }
+        if testing && job.is_none() && let Some(id) = &recipe {
+            live_checks(app, ui, id);
+        }
+    });
+    for (action, arg) in actions {
+        match action {
+            "live" => run_live_test(app, &arg),
+            "open-file" => {
+                let path = app.ws.as_ref().map(|w| w.root.join(&arg));
+                if let Some(path) = path {
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let is_dev_recipe = app.ws.as_ref().is_some_and(|w| path.parent().is_some_and(|d| ystudio_core::same_path(d, &w.layout.development_recipes)));
+                    if is_dev_recipe && app.open_recipe_by_id(&stem) {
+                        app.view = View::Editor;
+                    } else if path.is_file() {
+                        super::open_external(&path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn waiting_row(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        theme::paint_status_dot(ui, ui.cursor().min + vec2(6.0, 9.0), Status::Queued);
+        ui.add_space(16.0);
+        ui.label(RichText::new("Waiting for the agent to finish its other work.").small().weak());
+    });
+}
+
+/// One message of the transcript. `open` marks the question or consent the
+/// conversation is waiting on.
+fn message(app: &mut StudioApp, ui: &mut Ui, m: &chat::Message, open: bool, actions: &mut Vec<(&'static str, String)>) {
+    let p = theme::palette();
+    match (&m.role, &m.detail) {
+        (Role::User, _) => {
+            egui::Frame::new().fill(p.control).stroke(egui::Stroke::new(1.0, p.card_stroke)).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(&m.text).wrap().selectable(true));
+            });
+        }
+        (_, Detail::Question) | (_, Detail::Consent) => {
+            let consent = m.detail == Detail::Consent;
+            let color = if open { theme::amber() } else { theme::grey() };
+            egui::Frame::new().fill(if open { theme::signal_bg(color) } else { p.card })
+                .stroke(egui::Stroke::new(1.0, if open { color.gamma_multiply(0.6) } else { p.card_stroke }))
+                .corner_radius(4).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let heading = if consent { "Live test" } else if m.role == Role::Agent { "The agent asks" } else { "Approval needed" };
+                    ui.label(RichText::new(heading).small().semibold().color(color));
+                    ui.add(egui::Label::new(&m.text).wrap().selectable(true));
+                    if consent && open {
+                        ui.add_space(4.0);
+                        let recipe = app.chat.selected.clone().unwrap_or_default();
+                        if theme::primary(ui, app.writable(), "Run the live test…").on_hover_text("Installs and uninstalls the app on this computer, after you confirm.").clicked() {
+                            actions.push(("live", recipe));
+                        }
+                    } else if open {
+                        ui.label(RichText::new("Answer below to carry on.").small().weak());
+                    }
+                });
+        }
+        (Role::Agent, _) => {
+            CommonMarkViewer::new().max_image_width(Some(320)).show(ui, &mut app.md_cache, &m.text);
+        }
+        (_, Detail::Edits { files }) => {
+            for f in files {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (glyph, path) = match f.split_once(' ') {
+                        Some(("+", rest)) => (theme::icon::ADD, rest),
+                        Some(("-", rest)) => (theme::icon::DELETE, rest),
+                        _ => (theme::icon::EDIT, f.as_str()),
+                    };
+                    ui.label(RichText::new(glyph).family(theme::icon_family()).small().weak());
+                    if glyph == theme::icon::DELETE {
+                        ui.label(RichText::new(path).small().weak().strikethrough());
+                    } else if ui.link(RichText::new(path).small()).on_hover_text("Open").clicked() {
+                        actions.push(("open-file", path.to_string()));
+                    }
+                });
+            }
+        }
+        (_, Detail::Checks { checks }) => check_chips(ui, checks),
+        (_, Detail::Error) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(theme::icon::ERROR).family(theme::icon_family()).small().color(theme::red()));
+                ui.add(egui::Label::new(RichText::new(&m.text).small().color(theme::red())).wrap().selectable(true));
+            });
+        }
+        _ => {
+            ui.add(egui::Label::new(RichText::new(&m.text).small().weak()).wrap().selectable(true));
+        }
+    }
+}
+
+/// A row of checks: each a glyph in its signal colour and the check's name.
+fn check_chips(ui: &mut Ui, checks: &[Check]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+        for c in checks {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                match c.outcome {
+                    Outcome::Running => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(12.0, 14.0), egui::Sense::hover());
+                        theme::paint_status_dot(ui, rect.center(), Status::Working);
+                    }
+                    other => {
+                        let (glyph, color) = match other {
+                            Outcome::Pass => (theme::icon::CHECK, theme::green()),
+                            Outcome::Warn => (theme::icon::WARNING, theme::amber()),
+                            Outcome::Fail => (theme::icon::CLOSE, theme::red()),
+                            _ => (theme::icon::REMOVE, theme::grey()),
+                        };
+                        ui.label(RichText::new(glyph).family(theme::icon_family()).small().color(color));
+                    }
+                }
+                ui.label(RichText::new(&c.name).small());
+            });
+        }
+    });
+}
+
+/// Checks running for `recipe` now.
+fn live_checks(app: &StudioApp, ui: &mut Ui, recipe: &str) {
+    let checks = checks_snapshot(app, recipe);
+    ui.label(RichText::new("Checking").small().weak());
+    if checks.is_empty() {
+        ui.label(RichText::new("Waiting for the test harness.").small().weak());
+    } else {
+        check_chips(ui, &checks);
+    }
+}
+
+/// The turn in progress: elapsed time, and the agent's latest narration (or all
+/// of it, with *Show thinking and tool calls*).
+fn working(app: &mut StudioApp, ui: &mut Ui, job: u64) {
+    let narration = app.chat.narration;
+    let Some(j) = app.job_mut(job) else { return };
+    let elapsed = ystudio_core::process::fmt_duration(j.proc.elapsed());
+    let p = theme::palette();
+    egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0, p.card_stroke)).corner_radius(4).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(14.0, 16.0), egui::Sense::hover());
+            theme::paint_status_dot(ui, rect.center(), Status::Working);
+            ui.label(RichText::new(format!("Working · {elapsed}")).small());
+        });
+        if narration {
+            ui.allocate_ui(vec2(ui.available_width(), 260.0), |ui| crate::app::job_log(ui, &mut j.proc, &format!("chat-{job}")));
+        } else {
+            let recent: Vec<String> = j.proc.lines.iter().rev()
+                .filter(|l| matches!(l.stream, Stream::Tool | Stream::Thinking | Stream::Stdout) && !l.text.trim().is_empty())
+                .take(4).map(|l| ystudio_core::process::one_line(&l.text).into_owned()).collect();
+            for line in recent.into_iter().rev() {
+                ui.add(egui::Label::new(RichText::new(line).small().weak()).truncate());
+            }
+        }
+    });
+}
+
+fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
+    let i = index(app, key);
+    let recipe = i.and_then(|i| app.chat.threads[i].recipe.clone()).or_else(|| (!key.starts_with("new-")).then(|| key.to_string()));
+    let working = running_job(app, key).is_some() || app.chat.queue.iter().any(|q| q.key == key);
+    let asked = i.is_some_and(|i| app.chat.threads[i].open_question().is_some());
+    if !app.ws_cache.has_skill {
+        theme::banner(ui, theme::amber(), |ui| {
+            ui.label(RichText::new("This folder has no yardstick-recipes skill. Pull the latest Yardstick first.").small());
+        });
+        ui.add_space(6.0);
+    }
+    // The composer's draft is the recipe's own (see AgentState::focus).
+    app.agent.focus(recipe.as_deref().unwrap_or(key));
+    if !app.agent.draft.evidence.trim().is_empty() {
+        let lines = app.agent.draft.evidence.lines().count();
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let chip = format!("{}  Evidence · {lines} lines", theme::icon::ATTACH);
+            theme::badge(ui, chip, theme::grey()).on_hover_text(app.agent.draft.evidence.chars().take(1200).collect::<String>());
+            if ui.add(egui::Button::new(RichText::new(theme::icon::CLOSE).family(theme::icon_family()).small()).frame(false))
+                .on_hover_text("Remove the evidence").clicked()
+            {
+                remove = true;
+            }
+        });
+        if remove {
+            app.agent.draft.evidence.clear();
+        }
+        ui.add_space(4.0);
+    }
+    let id = egui::Id::unique(COMPOSER_ID);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused && ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let hint = if asked {
+        "Answer the agent…".to_string()
+    } else {
+        match &recipe {
+            Some(r) => format!("Ask or tell the agent about {r}…"),
+            None => "Describe the app to package…".into(),
+        }
+    };
+    let enabled = app.writable() && app.ws_cache.has_skill;
+    let edit = ui.add_enabled(enabled, egui::TextEdit::multiline(&mut app.agent.draft.freeform)
+        .id(id).hint_text(hint).desired_rows(3).desired_width(ui.available_width()).lock_focus(true))
+        .on_hover_text("Enter sends; Shift+Enter starts a new line.");
+    if std::mem::take(&mut app.chat.focus_composer) {
+        edit.request_focus();
+    }
+    let text = app.agent.draft.freeform.trim().to_string();
+    let has_evidence = !app.agent.draft.evidence.trim().is_empty();
+    let mut chosen: Option<(AgentTask, String, bool)> = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_enabled_ui(enabled && recipe.is_some(), |ui| {
+            let id = recipe.clone().unwrap_or_default();
+            let quick = |ui: &mut Ui, glyph: &str, label: &str, tip: &str| {
+                ui.add(egui::Button::new(RichText::new(format!("{glyph}  {label}")).small())).on_hover_text(tip).clicked()
+            };
+            if quick(ui, theme::icon::REPAIR, "Fix", "Diagnose and fix a failing recipe, with any evidence attached. What you typed goes with it.") {
+                let evidence = app.agent.draft.evidence.clone();
+                let shown = if text.is_empty() { "Fix this recipe.".to_string() } else { format!("Fix: {text}") };
+                chosen = Some((AgentTask::Fix { id: id.clone(), evidence, notes: text.clone() }, shown, true));
+            }
+            if quick(ui, theme::icon::SEARCH, "Review", "A read-only review against the skill; no files change.") {
+                chosen = Some((AgentTask::Review { id: id.clone() }, "Review this recipe.".into(), false));
+            }
+            if quick(ui, theme::icon::REFRESH, "Update", "Refresh the download source, version scheme or switches. What you typed goes with it.") {
+                let shown = if text.is_empty() { "Update this recipe.".to_string() } else { format!("Update: {text}") };
+                chosen = Some((AgentTask::Update { id: id.clone(), notes: text.clone() }, shown, true));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if working {
+                if ui.button(format!("{}  Stop", theme::icon::STOP)).on_hover_text("Stop the agent").clicked() {
+                    stop(app, key);
+                }
+            } else {
+                let can_send = enabled && (!text.is_empty() || has_evidence);
+                let send = theme::primary(ui, can_send, RichText::new(format!("{}  Send", theme::icon::SEND)));
+                if (send.clicked() || enter) && can_send {
+                    chosen = Some(match &recipe {
+                        Some(id) if has_evidence => {
+                            let shown = if text.is_empty() { "Fix this recipe.".to_string() } else { format!("Fix: {text}") };
+                            (AgentTask::Fix { id: id.clone(), evidence: app.agent.draft.evidence.clone(), notes: text.clone() }, shown, true)
+                        }
+                        _ => (AgentTask::Freeform { prompt: text.clone(), recipe: recipe.clone() }, text.clone(), false),
+                    });
+                }
+            }
+        });
+    });
+    if let Some((task, shown, tests)) = chosen {
+        if working {
+            app.error("The agent is still working on this recipe. Stop it, or wait for it to finish.");
+        } else {
+            super::agent::remember(app, &task);
+            send(app, key, recipe.clone(), task, shown, tests);
+            app.save_settings();
+        }
+    }
+    ui.add_space(2.0);
+    ui.add_enabled_ui(!working, |ui| super::settings::run_options(app, ui, "chat", true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::tests::fake_app;
+
+    #[test]
+    fn dots_list_what_needs_the_user_first() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        for (id, status) in [("done", Status::Complete), ("ask", Status::NeedsInput), ("broke", Status::Failed), ("quiet", Status::Idle)] {
+            let mut t = Thread::for_recipe(id);
+            t.status = status;
+            app.chat.threads.push(t);
+        }
+        app.chat.queue.push_back(QueuedTurn { key: "done".into(), task: AgentTask::Review { id: "done".into() }, tests: false });
+        let order: Vec<(String, Status)> = dots(&app).into_iter().map(|(k, _, s)| (k, s)).collect();
+        assert_eq!(order, [("ask".into(), Status::NeedsInput), ("broke".into(), Status::Failed), ("done".into(), Status::Queued)]);
+        // Idle conversations have no dot unless selected.
+        app.chat.selected = Some("quiet".into());
+        assert!(dots(&app).iter().any(|(k, _, s)| k == "quiet" && *s == Status::Idle));
+    }
+
+    #[test]
+    fn a_message_waits_while_another_agent_works_and_is_recorded_at_once() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        // Something else keeps the agent busy.
+        app.batch.queue.push_back(0);
+        send(&mut app, "app", Some("app".into()), AgentTask::Freeform { prompt: "Use the MSI".into(), recipe: Some("app".into()) }, "Use the MSI".into(), false);
+        assert_eq!(app.chat.queue.len(), 1);
+        let t = app.chat.threads.iter().find(|t| t.key == "app").unwrap();
+        assert_eq!(t.messages[0].role, Role::User);
+        assert_eq!(status_of(&app, t), Status::Queued);
+        // Saved where the workspace's conversations live.
+        let saved = Store::for_workspace(&app.ws.as_ref().unwrap().root).load_all();
+        assert_eq!(saved[0].messages[0].text, "Use the MSI");
+        stop(&mut app, "app");
+        assert!(app.chat.queue.is_empty());
+    }
+
+    #[test]
+    fn checks_done_completes_fails_or_asks_for_live_consent() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        say(&mut app, "app", Role::User, "Use the MSI", Detail::None);
+        app.bench.steps.insert(("app".into(), Step::Lint), StepState::Pass);
+        app.bench.steps.insert(("app".into(), Step::Schema), StepState::Pass);
+        app.workflow.options.live = true;
+        checks_done(&mut app, "app", true, false, "passed");
+        let t = &app.chat.threads[index(&app, "app").unwrap()];
+        assert_eq!(t.status, Status::NeedsInput);
+        assert!(t.open_question().is_some_and(|m| m.detail == Detail::Consent));
+        assert!(t.messages.iter().any(|m| matches!(&m.detail, Detail::Checks { checks } if checks.len() == 2)));
+        checks_done(&mut app, "app", false, false, "Schema: bad field");
+        assert_eq!(app.chat.threads[index(&app, "app").unwrap()].status, Status::Failed);
+        checks_done(&mut app, "app", true, true, "passed");
+        assert_eq!(app.chat.threads[index(&app, "app").unwrap()].status, Status::Complete);
+        // A recipe with no conversation gets none from its checks.
+        checks_done(&mut app, "other", true, true, "passed");
+        assert!(index(&app, "other").is_none());
+    }
+
+    #[test]
+    fn rename_moves_the_conversation() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        say(&mut app, "app", Role::User, "hello", Detail::None);
+        app.chat.selected = Some("app".into());
+        rename(&mut app, "app", "app-two");
+        assert!(index(&app, "app").is_none());
+        assert_eq!(app.chat.threads[index(&app, "app-two").unwrap()].recipe.as_deref(), Some("app-two"));
+        assert_eq!(app.chat.selected.as_deref(), Some("app-two"));
+        let saved = Store::for_workspace(&app.ws.as_ref().unwrap().root).load_all();
+        assert_eq!(saved.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["app-two"]);
+    }
+}
+

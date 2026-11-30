@@ -131,8 +131,7 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                             evidence += "\n\n--- transcript tail ---\n";
                             evidence += &tail.into_iter().rev().collect::<Vec<_>>().join("\n");
                         }
-                        app.agent.prepare_fix(&id, evidence);
-                        app.view = View::Agent;
+                        super::chat::attach_evidence(app, &id, evidence);
                     }
                 });
             });

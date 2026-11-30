@@ -432,7 +432,7 @@ pub enum ItemStatus {
 
 /// What the agent is asked to do with an item. `Auto` writes a new recipe or
 /// updates the existing one, depending on `request`; the others record a task
-/// started from a recipe's Agent tab, so it can be tracked and run again.
+/// started from a recipe's chat, so it can be tracked and run again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ItemAction {
@@ -541,7 +541,7 @@ impl BatchItem {
     }
 
     /// An item recording `task` for `recipe` (named `name`), so a run started
-    /// from a recipe's Agent tab is tracked, and can be run again, like any other.
+    /// from a recipe's chat is tracked, and can be run again, like any other.
     pub fn for_task(task: &crate::agent::AgentTask, recipe: &str, name: &str) -> Self {
         use crate::agent::AgentTask;
         let existing = |id: &str, request, action, notes: &str| BatchItem {
@@ -567,7 +567,7 @@ impl BatchItem {
         }
     }
 
-    /// The task an item made from an Agent tab run asks for; `None` for `Auto`,
+    /// The task an item made from a chat run asks for; `None` for `Auto`,
     /// whose task depends on the request and the workspace.
     pub fn explicit_task(&self) -> Option<crate::agent::AgentTask> {
         use crate::agent::AgentTask;

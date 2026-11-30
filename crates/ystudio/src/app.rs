@@ -50,7 +50,6 @@ pub enum View {
     Designer,
     Editor,
     TestBench,
-    Agent,
     Batch,
     Icons,
     Runs,
@@ -388,6 +387,7 @@ pub struct StudioApp {
     pub library: views::recipes::LibraryState,
     pub bench: BenchState,
     pub agent: views::agent::AgentState,
+    pub chat: views::chat::ChatState,
     pub batch: views::batch::BatchState,
     pub icons: views::icons::IconsState,
     pub runs_ui: views::runs::RunsState,
@@ -449,6 +449,7 @@ impl StudioApp {
     pub(crate) fn isolated_for_tests(ws: Workspace) -> Self {
         // Working lists the tests save go to a per-process temp folder, never %APPDATA%.
         ystudio_core::intake::Batch::override_root(std::env::temp_dir().join(format!("ystudio-test-batches-{}", std::process::id())));
+        ystudio_core::chat::Store::override_root(std::env::temp_dir().join(format!("ystudio-test-chats-{}", std::process::id())));
         ystudio_core::tenant::override_work_dir(std::env::temp_dir().join(format!("ystudio-test-tenant-{}", std::process::id())));
         let settings = Settings::default();
         let mut app = Self {
@@ -460,7 +461,7 @@ impl StudioApp {
             verdicts: BTreeMap::new(), ledger: Ledger::default(), completion: BTreeMap::new(),
             usage: Vec::new(), usage_by_job: HashMap::new(), usage_log: std::env::temp_dir().join(format!("ystudio-test-usage-{}.jsonl", std::process::id())),
             runs: Vec::new(), perf: Perf::default(), git_status: None, git_check: None, ws_scan: None, branch_menu: Default::default(),
-            library: Default::default(), bench: Default::default(), agent: Default::default(),
+            library: Default::default(), bench: Default::default(), agent: Default::default(), chat: Default::default(),
             batch: Default::default(), icons: Default::default(), runs_ui: Default::default(),
             docs: Default::default(), promote: Default::default(), update: Default::default(), workflow: Default::default(),
             elevation: Default::default(), tools: views::tools::ToolsState::fixed(), refocus: false,
@@ -526,6 +527,7 @@ impl StudioApp {
             library: Default::default(),
             bench: Default::default(),
             agent: Default::default(),
+            chat: Default::default(),
             batch: Default::default(),
             icons: Default::default(),
             runs_ui: Default::default(),
@@ -802,7 +804,7 @@ impl StudioApp {
             self.error(format!("Could not record that {id} passed: {e:#}"));
         }
         self.refresh_completion();
-        // A recipe fixed and validated outside Recipe Builder (its Test or Agent tab)
+        // A recipe fixed and validated outside Recipe Builder (its Test tab or its chat)
         // must not keep a working-list item reading "failed".
         if self.completion(id).is_complete() {
             views::batch::recipe_validated(self, id, &run.timestamp, &run.dir);
@@ -1152,6 +1154,7 @@ impl StudioApp {
         self.poll_git_status();
         crate::elevation::poll(self);
         crate::workflow::poll(self);
+        views::chat::poll(self);
     }
 
     /// Reads what a finished agent run cost, notes it in its log, and keeps it.
@@ -1185,6 +1188,15 @@ impl StudioApp {
         let started = self.jobs[idx].started_sys;
         let text = self.jobs[idx].proc.report_text();
         let kind = self.jobs[idx].kind.clone();
+        // An agent turn's reply, edits and question go into its recipe's conversation.
+        let mut turn = views::chat::TurnEnd::default();
+        let mut agent_changes = Vec::new();
+        if let (JobKind::Agent { before, .. } | JobKind::WorkflowRepair { before }, Some(ws)) = (&kind, &self.ws) {
+            let mut changes = before.diff(&Snapshot::take(ws));
+            changes.sort_by(|a, b| a.path().cmp(b.path()));
+            turn = views::chat::turn_finished(self, id, &changes, ok, cancelled);
+            agent_changes = changes;
+        }
         if cancelled && matches!(kind, JobKind::WorkflowHarness { .. } | JobKind::WorkflowRepair { .. }) {
             crate::workflow::stop(self, true);
         } else if cancelled && matches!(kind, JobKind::Agent { batch_item: Some(_), .. }) {
@@ -1233,13 +1245,8 @@ impl StudioApp {
             JobKind::WorkflowRepair { before } => {
                 crate::workflow::repair_finished(self, id, before, ok, &text);
             }
-            JobKind::Agent { before, batch_item, verification } => {
-                if let Some(ws) = &self.ws {
-                    let after = Snapshot::take(ws);
-                    let mut changes = before.diff(&after);
-                    changes.sort_by(|a, b| a.path().cmp(b.path()));
-                    self.agent.changes = changes;
-                }
+            JobKind::Agent { before: _, batch_item, verification } => {
+                self.agent.changes = agent_changes;
                 self.agent.reported = ystudio_core::agent::reported_recipes(&text);
                 self.refresh_recipes();
                 // Reload the open recipe if the agent changed it and there are no local edits.
@@ -1277,7 +1284,23 @@ impl StudioApp {
                     let resume_batch = batch_item.is_some();
                     let items = batch_item.into_iter().collect();
                     let target = crate::workflow::Target { id: verification.recipe_id.clone(), items };
-                    if ok && !blocked {
+                    // A message that left the recipe as it was has nothing to test.
+                    let unchanged = verification.only_if_changed && !turn.changed_recipe(&verification.recipe_id);
+                    let asked = ystudio_core::agent::question(&text);
+                    if unchanged {
+                        // Nothing to check: the conversation shows how the turn ended.
+                    } else if let Some(question) = asked {
+                        // The agent waits for the user; its working-list item says where.
+                        if let Some((batch_id, idx)) = target.items.first() {
+                            views::batch::check_finished(self, batch_id, *idx, ystudio_core::intake::BatchCheck {
+                                recipe: target.id,
+                                passed: false,
+                                note: format!("The agent asked a question; answer it in the chat: {question}"),
+                                timestamp: ystudio_core::intake::timestamp(), summary_dir: None, live: false,
+                            });
+                            views::batch::start_next(self);
+                        }
+                    } else if ok && !blocked {
                         crate::workflow::enqueue(self, target, verification.options, true, resume_batch);
                         // Multi-agent mode: the finished agent's slot researches the next app.
                         if resume_batch && crate::workflow::parallel_agents(self) > 1 {
@@ -1494,6 +1517,7 @@ impl StudioApp {
             self.perf.show = !self.perf.show;
             self.perf.max_ms = 0.0;
         }
+        views::chat::shortcut(self, ctx);
         let save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         if save && self.recipe.as_ref().is_some_and(|r| r.dirty()) {
             self.save_recipe();
@@ -1520,7 +1544,7 @@ impl StudioApp {
         // icon search for a Builder item or the open recipe's Icon tab; the
         // library-wide Icons page has its own entry.
         let section = match self.view {
-            View::Designer | View::Editor | View::TestBench | View::Agent => View::Batch,
+            View::Designer | View::Editor | View::TestBench => View::Batch,
             View::Icons if self.icons.batch_item.is_some() => View::Batch,
             View::Icons
                 if self.recipe.as_ref().is_some_and(|r| self.icons.recipe_id.as_deref() == Some(r.id.as_str())) =>
@@ -1583,7 +1607,7 @@ impl StudioApp {
     /// whether it has unsaved edits or lint errors) and goes back to it.
     fn open_recipe_chip(&mut self, ui: &mut Ui) {
         let Some(r) = &self.recipe else { return };
-        if matches!(self.view, View::Designer | View::Editor | View::TestBench | View::Agent) {
+        if matches!(self.view, View::Designer | View::Editor | View::TestBench) {
             return;
         }
         let errors = lint::count(&r.diagnostics, lint::Severity::Error);
@@ -1631,6 +1655,7 @@ impl StudioApp {
             if ui.selectable_label(self.console_open, console_label).clicked() {
                 self.console_open = !self.console_open;
             }
+            views::chat::toggle(self, ui);
             crate::elevation::badge(self, ui);
             views::update::badge(self, ui);
             if self.perf.show {
@@ -2047,6 +2072,11 @@ impl StudioApp {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(base).inner_margin(egui::Margin::symmetric(12, 4)))
             .show(ui, |ui| self.status_bar(ui));
+        // Before the console, so a docked chat runs the full height beside it.
+        let docked = self.chat.open && ui.ctx().content_rect().width() >= views::chat::DOCK_MIN_WIDTH;
+        if docked {
+            views::chat::panel(self, ui);
+        }
         if self.console_open {
             // Never so tall that the page above loses its content.
             let max = (ui.available_height() - 400.0).max(100.0);
@@ -2054,7 +2084,11 @@ impl StudioApp {
         }
         let content = {
             let p = theme::palette();
-            let top_left = if self.console_open { egui::CornerRadius { nw: 8, ..Default::default() } } else { egui::CornerRadius { nw: 8, sw: 8, ..Default::default() } };
+            let mut top_left = if self.console_open { egui::CornerRadius { nw: 8, ..Default::default() } } else { egui::CornerRadius { nw: 8, sw: 8, ..Default::default() } };
+            if docked {
+                top_left.ne = 8;
+                top_left.se = if self.console_open { 0 } else { 8 };
+            }
             egui::Frame::new().fill(p.layer).stroke(egui::Stroke::new(1.0, p.card_stroke)).corner_radius(top_left).inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 12 })
         };
         egui::CentralPanel::default().frame(content).show(ui, |ui| {
@@ -2062,7 +2096,7 @@ impl StudioApp {
             match self.view {
                 View::Home => views::home::show(self, ui),
                 View::Recipes => views::recipes::show(self, ui),
-                View::Designer | View::Editor | View::TestBench | View::Agent => views::batch::show_recipe(self, ui),
+                View::Designer | View::Editor | View::TestBench => views::batch::show_recipe(self, ui),
                 View::Batch => views::batch::show(self, ui),
                 View::Icons
                     if self.icons.batch_item.is_none()
@@ -2077,6 +2111,9 @@ impl StudioApp {
                 View::Settings => views::settings::show(self, ui),
                 View::Setup => views::setup::show(self, ui),
                 View::Plugin(tab) => views::plugin_page::show(self, ui, tab),
+            }
+            if !docked {
+                views::chat::panel(self, ui);
             }
         });
     }

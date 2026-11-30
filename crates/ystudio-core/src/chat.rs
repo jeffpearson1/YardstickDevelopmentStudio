@@ -198,8 +198,16 @@ impl Thread {
         if self.status != Status::NeedsInput {
             return None;
         }
-        self.messages.iter().rev().find(|m| m.role != Role::Studio || m.detail == Detail::Question)
-            .filter(|m| matches!(m.detail, Detail::Question | Detail::Consent))
+        // The newest question or consent request, unless someone spoke after it.
+        for m in self.messages.iter().rev() {
+            if matches!(m.detail, Detail::Question | Detail::Consent) {
+                return Some(m);
+            }
+            if m.role != Role::Studio {
+                return None;
+            }
+        }
+        None
     }
 
     /// The thread now belongs to `id` (the agent named the recipe it wrote,

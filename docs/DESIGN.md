@@ -26,7 +26,7 @@ yardstick-studio.exe
 │   ├─ highlight.rs      YAML/PowerShell syntax highlighting (egui LayoutJob)
 │   ├─ theme.rs          Fluent tokens (light/dark), brand art, fonts, nav items, badges, cards, info bars, accent buttons
 │   └─ views/            home (launcher), recipes (+ recipe header and tabs in mod.rs), designer, editor,
-│                        testbench, agent, batch (Recipe Builder), icons, runs (History), docs (Help), promote (Publish), settings,
+│                        testbench, agent (drafts, starting runs), chat (the agent panel), batch (Recipe Builder), icons, runs (History), docs (Help), promote (Publish), settings,
 │                        setup (first-run wizard), update, plugins (Settings card, trust prompt), plugin_page (a plugin's tab)
 └─ crates/ystudio-core   headless engine; no GUI types; unit tested
     ├─ workspace.rs      open + classify a Yardstick folder, layout from Yardstick.Project.psd1, recipe metadata
@@ -139,10 +139,23 @@ and a closing line with turns, time and cost. Narration can be hidden per log (*
 calls*) and is left out of `RunningProcess::report_text`, which is what `STUDIO-RECIPES:`,
 approval and failure summaries are read from.
 
-The Agent tab keeps a draft per recipe (`AgentState::focus`), shows the open recipe's own latest
-run (with a link when the agent is busy on another recipe), clears the prompt once a run starts,
-and keeps the last 50 started prompts in `Settings::agent_prompt_history` (*History*: this
-recipe's first, then others').
+The agent chat (`views/chat.rs`) is a panel docked on the right of every page (floating over
+the page below 1400 px) where every agent edit to a recipe happens: one conversation per recipe
+(see *Conversations* below). Its header is a row of status dots, one per conversation that has
+anything to show, ordered by how much it needs the user, with the selected one underlined; under
+it the recipe's name links back to the recipe. The transcript shows the user's messages in a
+tinted block, the agent's replies as Markdown, edits as file links, checks as a row of chips, and
+an open question or live-test consent as an amber card. Fix, Review and Update sit beside *Send*;
+evidence from the Test tab or History arrives as a chip and turns *Send* into a Fix. Each recipe
+keeps its own draft (`AgentState::focus`), and the last 50 sent prompts are in
+`Settings::agent_prompt_history` (the `⋯` menu's *Recent prompts*).
+
+Turns run hands-off. A Fix or Update is tested and repaired automatically, behind the usual
+consent dialog when live tests are on. A plain message runs safe checks only if the turn changed
+the recipe; if the user wants live tests, the conversation then asks for consent with a card that
+opens the consent dialog. Recipe Builder's authoring agents and repair agents are turns of the
+same conversations (a repair resumes the session that wrote the recipe), so their dots appear
+too. While another agent works, a message waits (*queued*) and starts when it is free.
 
 ### Conversations (`chat.rs`)
 
@@ -435,8 +448,8 @@ Enforcement:
    the history and per-phase results.
 3. **Agentic.** *New recipe* opens Recipe Builder's inline composer; *Write with agent* adds it
    to the working list and runs the same author, test and repair pipeline as any other item;
-   or the open recipe's Agent tab (Fix with the
-   latest failing run, Review, Update, Freeform) → stream → back to Test.
+   or the agent chat beside any page: a message, or Fix (with the latest failing run attached),
+   Review or Update, then hands-off checks and repairs in the same conversation.
 4. **Publish.** Publish → select complete Development recipes → *Open pull requests…* →
    confirm → open the pull request (or GitHub's compare page) in the browser.
 5. **Recipe Builder.** Its persistent left-hand working list holds existing recipes, new recipe
@@ -444,7 +457,7 @@ Enforcement:
    Library, compose one inline, or import/paste a request list; opening another list offers
    append or save/replace. The list is the page's only navigation: its first row is the list's
    overview (name and how many are left), and selecting an existing recipe keeps the list visible
-   and opens its Design, YAML, Test, Icon and Agent tabs in the right pane without losing
+   and opens its Design, YAML, Test and Icon tabs in the right pane without losing
    progress. Saving, opening, reporting and clearing the list live in its `⋯` menu, and the
    agent and test options for a run open from a one-line summary under the actions (the agent
    defaults are the ones Settings keeps). Complete all remaining recipes, a checked subset, or one recipe, and pause a

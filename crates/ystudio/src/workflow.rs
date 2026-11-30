@@ -32,6 +32,8 @@ impl Default for Options {
 pub struct Verification {
     pub recipe_id: String,
     pub options: Options,
+    /// A chat message: test only if the turn changed the recipe.
+    pub only_if_changed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +241,11 @@ fn recipe_path(app: &StudioApp, id: &str, repair: bool) -> Option<PathBuf> {
     })
 }
 
+/// Whether the test-and-repair run is checking, repairing, or waiting to test `recipe`.
+pub fn testing(app: &StudioApp, recipe: &str) -> bool {
+    app.workflow.run.as_ref().is_some_and(|r| !r.stopped && !r.cancelled && r.targets().any(|t| t.id.eq_ignore_ascii_case(recipe)))
+}
+
 /// Whether an agent or a check run is working on an item of `batch_id`.
 pub fn works_on(app: &StudioApp, batch_id: &str) -> bool {
     let agent = app.jobs.iter().any(|j| {
@@ -323,7 +330,11 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
         });
     });
     if cancel {
-        app.workflow.request = None;
+        if let Some(Request::Agent(task)) = app.workflow.request.take()
+            && let Some(id) = task.recipe_id()
+        {
+            crate::views::chat::not_sent(app, &id);
+        }
         app.workflow.ack = false;
     } else if go {
         let request = app.workflow.request.take().unwrap();
@@ -683,9 +694,12 @@ fn start_repair(app: &mut StudioApp, job: TestJob, evidence: String) {
         id: id.clone(), evidence,
         notes: "Fix only this recipe's failure. Studio will re-run every check after your reply. Do not run live installs yourself. For environmental blockers report STUDIO-BLOCKED: <reason> without editing the recipe.".into(),
     };
-    let Some(ws) = app.ws.as_ref() else { return };
+    if app.ws.is_none() {
+        return;
+    }
     #[cfg(test)]
     if app.workflow.fake_repairs.is_some() {
+        let ws = app.ws.as_ref().unwrap();
         let spec = ystudio_core::process::ProcessSpec::new(format!("fake repair {id}"), "agent", &ws.root);
         let before = Snapshot::take(ws);
         let (proc, feed) = ystudio_core::process::RunningProcess::remote(spec, "test", None, Box::new(|| {}));
@@ -697,13 +711,19 @@ fn start_repair(app: &mut StudioApp, job: TestJob, evidence: String) {
     let mut options = crate::views::settings::agent_options(app);
     // The Studio runs the agents in parallel; each one works alone.
     options.multi_agent &= parallel_agents(app) <= 1;
-    let spec = match agent::build_command(ws, app.settings.agent_backend, &app.settings.agent_model, &app.settings.production_paths, &task, options) {
-        Ok(spec) => spec,
+    let attempts = app.workflow.run.as_ref().map(|r| r.options.attempts).unwrap_or(job.attempt);
+    let note = crate::views::chat::repair_starting(app, &id, job.attempt, attempts);
+    // The repair is the next turn of the recipe's conversation, so it resumes the
+    // session that wrote the recipe.
+    let (spec, key) = match crate::views::chat::prepare_turn(app, &task, crate::views::chat::Said::Studio(note), options) {
+        Ok(turn) => turn,
         Err(e) => { record_check(app, &job, false, format!("Could not start repair: {e:#}"), None, None); return; }
     };
+    let Some(ws) = app.ws.as_ref() else { return };
     let before = Snapshot::take(ws);
     app.workflow.message = format!("Repairing {id}; next test attempt {}", job.attempt);
     let started = app.start_job(spec, JobKind::WorkflowRepair { before });
+    crate::views::chat::bind(app, &key, started);
     app.agent.job = started;
     if !job.target.items.is_empty() {
         app.batch.run_job = started;
@@ -788,6 +808,7 @@ fn record_check(app: &mut StudioApp, job: &TestJob, passed: bool, note: String, 
     for (batch_id, idx) in &job.target.items {
         crate::views::batch::check_finished(app, batch_id, *idx, check.clone());
     }
+    crate::views::chat::checks_done(app, &job.target.id, passed, live, &note);
     app.workflow.message = format!("{}: {note}", job.target.id);
     if passed { app.notify(app.workflow.message.clone()); } else { app.error(app.workflow.message.clone()); }
 }
@@ -1355,8 +1376,10 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         assert!(app.jobs.is_empty());
         app.workflow.request = None;
         app.open_recipe_by_id("app");
-        app.view = crate::app::View::Agent;
-        render(&mut app, "agent-narrow", 900, 600);
+        app.view = crate::app::View::Designer;
+        crate::views::chat::open_for(&mut app, "app");
+        render(&mut app, "chat-narrow", 900, 600);
+        app.chat.open = false;
         app.recipe.as_mut().unwrap().text.push_str("description: unsaved edit\n");
         crate::views::batch::prompt_clear_for_tests(&mut app);
         render(&mut app, "batch-clear-open-dirty", 1400, 900);
@@ -1436,7 +1459,6 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
             render(&mut app, &format!("recipe-tab-{}", name.to_lowercase()), 1400, 900);
         }
         assert_eq!(app.icons.recipe_id.as_deref(), Some("app"));
-        assert_eq!(app.agent.target_id, "app");
 
         app.view = crate::app::View::Recipes;
         app.library.selecting = true;
@@ -1549,12 +1571,12 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         render(&mut app, "publish-browser-prompt", 1400, 900);
     }
 
-    /// Runs from a recipe's Agent tab are tracked as requests and re-run as asked.
+    /// Runs from a recipe's conversation are tracked as requests and re-run as asked.
     #[test]
     fn agent_tab_runs_become_requests_that_repeat_the_task() {
         let (dir, mut app) = fake_app();
         assert!(app.open_recipe_by_id("app"));
-        crate::views::open_recipe_tab(&mut app, crate::app::View::Agent);
+        crate::views::chat::open_for(&mut app, "app");
         let fix = AgentTask::Fix { id: "app".into(), evidence: "MSI 1603 in the install log".into(), notes: "x64 only".into() };
         let review = AgentTask::Review { id: "app".into() };
         let tracked = crate::views::agent::tracking_request(&app, &fix).unwrap();
@@ -1621,8 +1643,9 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         render(&mut app, "usage-runs-light", 1400, 900);
         app.settings.dark_mode = true;
         assert!(app.open_recipe_by_id("app"));
-        crate::views::open_recipe_tab(&mut app, crate::app::View::Agent);
+        crate::views::chat::open_for(&mut app, "app");
         render(&mut app, "usage-agent-picker", 1400, 900);
+        app.chat.open = false;
         let mut batch = ystudio_core::intake::Batch::from_items("credits", vec![ystudio_core::intake::BatchItem {
             app: "App".into(), existing_recipe: "app".into(), request: ystudio_core::intake::RequestKind::Update, ..Default::default()
         }]);
