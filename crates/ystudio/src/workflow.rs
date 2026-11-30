@@ -735,6 +735,9 @@ fn fail(app: &mut StudioApp, evidence: String, summary: String, blocker: bool) {
 /// Starts a repair agent for `job`; a recipe that cannot be repaired is recorded as failed.
 fn start_repair(app: &mut StudioApp, job: TestJob, evidence: String) {
     let id = job.target.id.clone();
+    // A recipe that came from a Yardstick log keeps that failure in view.
+    let production = crate::views::batch::log_evidence(app, &job.target.items);
+    let evidence = if production.is_empty() { evidence } else { format!("{evidence}\n\n--- The failure in production that brought this recipe here ---\n{production}") };
     let task = AgentTask::Fix {
         id: id.clone(), evidence,
         notes: "Fix only this recipe's failure. Studio will re-run every check after your reply. Do not run live installs yourself. For environmental blockers report STUDIO-BLOCKED: <reason> without editing the recipe.".into(),

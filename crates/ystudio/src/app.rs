@@ -160,6 +160,8 @@ pub enum JobKind {
     TenantRemove { recipe_id: String, result: PathBuf },
     /// A plugin step; `dir` is its work item, or the plugin's work root.
     PluginStep { plugin: String, dir: PathBuf, step: String, result: PathBuf, risk: ystudio_core::plugin::Risk, purpose: views::plugin_page::Purpose },
+    /// Yardstick's parser reading a run of a Yardstick log for Recipe Builder.
+    LogImport { result: PathBuf, log: PathBuf },
     /// An agent task of a plugin, working in a work item's folder.
     PluginAgent { plugin: String, dir: PathBuf, task: String, before: Snapshot },
 }
@@ -388,6 +390,7 @@ pub struct StudioApp {
     pub bench: BenchState,
     pub agent: views::agent::AgentState,
     pub chat: views::chat::ChatState,
+    pub ylog: views::ylog::LogImport,
     pub batch: views::batch::BatchState,
     pub icons: views::icons::IconsState,
     pub runs_ui: views::runs::RunsState,
@@ -461,7 +464,7 @@ impl StudioApp {
             verdicts: BTreeMap::new(), ledger: Ledger::default(), completion: BTreeMap::new(),
             usage: Vec::new(), usage_by_job: HashMap::new(), usage_log: std::env::temp_dir().join(format!("ystudio-test-usage-{}.jsonl", std::process::id())),
             runs: Vec::new(), perf: Perf::default(), git_status: None, git_check: None, ws_scan: None, branch_menu: Default::default(),
-            library: Default::default(), bench: Default::default(), agent: Default::default(), chat: Default::default(),
+            library: Default::default(), bench: Default::default(), agent: Default::default(), chat: Default::default(), ylog: Default::default(),
             batch: Default::default(), icons: Default::default(), runs_ui: Default::default(),
             docs: Default::default(), promote: Default::default(), update: Default::default(), workflow: Default::default(),
             elevation: Default::default(), tools: views::tools::ToolsState::fixed(), refocus: false,
@@ -528,6 +531,7 @@ impl StudioApp {
             bench: Default::default(),
             agent: Default::default(),
             chat: Default::default(),
+            ylog: Default::default(),
             batch: Default::default(),
             icons: Default::default(),
             runs_ui: Default::default(),
@@ -1234,6 +1238,7 @@ impl StudioApp {
                     self.advance_queue();
                 }
             }
+            JobKind::LogImport { result, log } => views::ylog::finished(self, id, ok, &result, &log),
             JobKind::BatchExtract { batch_id, backend } => {
                 views::batch::extract_finished(self, &batch_id, ok, &backend);
             }
@@ -2046,6 +2051,7 @@ impl StudioApp {
         views::recipes::windows(self, &ctx);
         views::batch::paste_window(self, &ctx);
         views::batch::modals(self, &ctx);
+        views::ylog::modal(self, &ctx);
         views::testbench::live_modal(self, &ctx);
         views::tenant::run_modal(self, &ctx);
         views::tenant::remove_dialog(self, &ctx);

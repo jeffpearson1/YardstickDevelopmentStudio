@@ -27,6 +27,7 @@ pub mod update;
 pub mod usage;
 pub mod validation;
 pub mod workspace;
+pub mod ylog;
 
 pub use workspace::{Workspace, WorkspaceKind};
 
