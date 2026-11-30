@@ -356,8 +356,8 @@ fn item_key(item: &BatchItem) -> String {
     else { item.recipe_id() }
 }
 
-fn status_badge(ui: &mut Ui, s: ItemStatus) {
-    let (t, c) = match s {
+fn status_text(s: ItemStatus) -> (&'static str, egui::Color32) {
+    match s {
         ItemStatus::Pending => ("pending", theme::grey()),
         ItemStatus::Queued => ("queued", theme::blue()),
         ItemStatus::Running => ("running", theme::amber()),
@@ -365,64 +365,89 @@ fn status_badge(ui: &mut Ui, s: ItemStatus) {
         ItemStatus::Done => ("done", theme::green()),
         ItemStatus::Failed => ("failed", theme::red()),
         ItemStatus::Skipped => ("skipped", theme::grey()),
-    };
-    theme::badge(ui, t, c);
+    }
 }
 
-/// "done" covers both "the agent wrote a recipe" and "checks passed"; say which,
-/// and whether the recipe is complete (the contents that passed a live test).
-fn item_status_badge(app: &StudioApp, ui: &mut Ui, it: &BatchItem) {
+/// What an item's status means, for its badge in the table and its dot's
+/// tooltip in the list: "done" covers both "the agent wrote a recipe" and
+/// "checks passed", so it says which, and whether the recipe is complete (the
+/// contents that passed a live test).
+fn item_state(app: &StudioApp, it: &BatchItem) -> (&'static str, egui::Color32, Option<&'static str>) {
     if it.status == ItemStatus::Delegated {
-        let (text, color) = if it.status_note.starts_with("Needs attention") {
-            ("plugin needs attention", theme::red())
+        let owned = Some("This request is owned by its linked plugin work item. Open it to continue or review progress.");
+        return if it.status_note.starts_with("Needs attention") {
+            ("plugin needs attention", theme::red(), owned)
         } else if it.status_note.starts_with("Waiting for you") {
-            ("waiting for you", theme::amber())
+            ("waiting for you", theme::amber(), owned)
         } else if it.status_note.starts_with("Running") {
-            ("running in plugin", theme::blue())
+            ("running in plugin", theme::blue(), owned)
         } else {
-            ("in plugin", theme::blue())
+            ("in plugin", theme::blue(), owned)
         };
-        theme::badge(ui, text, color).on_hover_text("This request is owned by its linked plugin work item. Open it to continue or review progress.");
-        return;
     }
     // A failed item whose recipes have since passed a live test (in a working list
     // that was not open at the time) is complete; the recipe, not the old run, decides.
-    let fixed_since = it.status == ItemStatus::Failed
-        && it.is_recipe_work()
-        && item_recipe_ids(it).iter().all(|id| app.completion(id).is_complete());
-    if fixed_since {
-        theme::badge(ui, "complete · not published", theme::green())
-            .on_hover_text("This item failed earlier, but its recipe has since passed a live install test and is unchanged. Ready to publish.");
-        return;
+    if fixed_since(app, it) {
+        return ("complete · not published", theme::green(),
+            Some("This item failed earlier, but its recipe has since passed a live install test and is unchanged. Ready to publish."));
     }
     if it.status != ItemStatus::Done {
-        return status_badge(ui, it.status);
+        let (t, c) = status_text(it.status);
+        return (t, c, None);
     }
     if !it.is_recipe_work() {
-        theme::badge(ui, "complete in plugin", theme::green()).on_hover_text("The linked plugin workflow completed. This request remains excluded from Recipe Builder batch actions.");
-        return;
+        return ("complete in plugin", theme::green(), Some("The linked plugin workflow completed. This request remains excluded from Recipe Builder batch actions."));
     }
     match it.action {
-        ItemAction::Review => {
-            theme::badge(ui, "reviewed", theme::green()).on_hover_text("The agent reviewed the recipe without changing it; its findings are in the agent's output.");
-            return;
-        }
-        ItemAction::Freeform if it.checks.is_empty() => {
-            theme::badge(ui, "agent finished", theme::blue()).on_hover_text("The agent finished the task.");
-            return;
-        }
+        ItemAction::Review => return ("reviewed", theme::green(), Some("The agent reviewed the recipe without changing it; its findings are in its conversation.")),
+        ItemAction::Freeform if it.checks.is_empty() => return ("agent finished", theme::blue(), Some("The agent finished the task.")),
         _ => {}
     }
     let ids: Vec<String> = if it.recipes.is_empty() { vec![it.recipe_id()] } else { it.recipes.clone() };
-    let (text, color, hover) = if ids.iter().all(|id| app.completion(id).is_complete()) {
-        ("complete · not published", theme::green(), "Passed a live install test and unchanged since. Ready to publish.")
+    if ids.iter().all(|id| app.completion(id).is_complete()) {
+        ("complete · not published", theme::green(), Some("Passed a live install test and unchanged since. Ready to publish."))
     } else if !it.checks.is_empty() && it.checks.iter().all(|c| c.passed) {
-        ("checks passed", theme::blue(), "The checks that ran passed, but no live install test of the current recipe has.")
+        ("checks passed", theme::blue(), Some("The checks that ran passed, but no live install test of the current recipe has."))
     } else {
         let updated = matches!(it.action, ItemAction::Fix | ItemAction::Update);
-        (if updated { "recipe updated" } else { "recipe written" }, theme::blue(), "The agent finished. Run the checks to validate it.")
-    };
-    theme::badge(ui, text, color).on_hover_text(hover);
+        (if updated { "recipe updated" } else { "recipe written" }, theme::blue(), Some("The agent finished. Run the checks to validate it."))
+    }
+}
+
+fn fixed_since(app: &StudioApp, it: &BatchItem) -> bool {
+    it.status == ItemStatus::Failed && it.is_recipe_work() && item_recipe_ids(it).iter().all(|id| app.completion(id).is_complete())
+}
+
+fn item_status_badge(app: &StudioApp, ui: &mut Ui, it: &BatchItem) {
+    let (text, color, hover) = item_state(app, it);
+    let badge = theme::badge(ui, text, color);
+    if let Some(hover) = hover {
+        badge.on_hover_text(hover);
+    }
+}
+
+/// An item's dot in the working list. A conversation about its recipe that is
+/// working, queued or waiting for the user outranks what the list recorded.
+fn item_dot(app: &StudioApp, it: &BatchItem) -> ystudio_core::chat::Status {
+    use ystudio_core::chat::Status;
+    let live = item_recipe_ids(it).iter().filter_map(|id| {
+        let key = ystudio_core::chat::key_for(id);
+        app.chat.threads.iter().find(|t| t.key == key).map(|t| super::chat::status_of(app, t))
+    }).filter(|s| matches!(s, Status::Working | Status::Queued | Status::NeedsInput)).min();
+    if let Some(s) = live {
+        return s;
+    }
+    match it.status {
+        ItemStatus::Delegated if it.status_note.starts_with("Needs attention") => Status::Failed,
+        ItemStatus::Delegated if it.status_note.starts_with("Waiting for you") => Status::NeedsInput,
+        ItemStatus::Delegated if it.status_note.starts_with("Running") => Status::Working,
+        ItemStatus::Failed if fixed_since(app, it) => Status::Complete,
+        ItemStatus::Failed => Status::Failed,
+        ItemStatus::Queued => Status::Queued,
+        ItemStatus::Running => Status::Working,
+        ItemStatus::Done => Status::Complete,
+        ItemStatus::Pending | ItemStatus::Skipped | ItemStatus::Delegated => Status::Idle,
+    }
 }
 
 fn request_color(r: RequestKind) -> egui::Color32 {
@@ -877,13 +902,12 @@ pub fn start_authoring(app: &mut StudioApp, indices: Vec<usize>, options: crate:
 /// coordinator runs one of them through the harness at a time.
 pub fn start_next(app: &mut StudioApp) {
     let parallel = crate::workflow::parallel_agents(app);
+    // One at a time: the next app waits for the last one's tests as well.
     if parallel <= 1 && any_agent_running(app) {
         return;
     }
-    // Other agents (a chat turn, an extraction) still run alone.
-    if parallel > 1
-        && app.jobs.iter().any(|j| j.proc.is_running() && matches!(j.kind, JobKind::Agent { batch_item: None, .. } | JobKind::BatchExtract { .. }))
-    {
+    // Work that must run alone, and extraction of a list, hold everything else.
+    if crate::workflow::exclusive_busy(app) || app.jobs.iter().any(|j| j.proc.is_running() && matches!(j.kind, JobKind::BatchExtract { .. })) {
         return;
     }
     let Some(ws) = app.ws.clone() else {
@@ -1345,7 +1369,14 @@ fn working_list(app: &mut StudioApp, ui: &mut Ui) {
                     if checked { app.batch.selected_items.insert(n); } else { app.batch.selected_items.remove(&n); }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    item_status_badge(app, ui, &item);
+                    // A dot, not a word: the state's wording is its tooltip.
+                    let status = item_dot(app, &item);
+                    let (text, _, hover) = item_state(app, &item);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    theme::paint_status_dot(ui, rect.center(), status);
+                    let tip = match hover { Some(h) => format!("{text}\n{h}"), None => text.to_string() };
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+                    resp.on_hover_text(tip);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title = if item.app.trim().is_empty() { item_key(&item) } else { item.app.clone() };
                         let selected = !app.batch.composing && app.batch.selected == Some(n);

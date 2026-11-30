@@ -362,19 +362,30 @@ pub fn checks_done(app: &mut StudioApp, recipe: &str, passed: bool, live_ran: bo
     set_status(app, &chat::key_for(recipe), status);
 }
 
-/// Whether a new turn can start now. Only one agent works at a time outside
-/// Recipe Builder's multi-agent runs.
-fn can_start(app: &StudioApp) -> bool {
-    !crate::workflow::busy(app) && app.batch.queue.is_empty() && app.workflow.request.is_none()
+/// Whether a turn of `key` can start now: a slot is free (conversations,
+/// Recipe Builder and repairs share *Agents at once*), nothing that must run
+/// alone is running, no consent dialog is open, and the conversation has no
+/// turn running already.
+fn can_start(app: &StudioApp, key: &str) -> bool {
+    !crate::workflow::exclusive_busy(app)
+        && app.workflow.request.is_none()
+        && crate::workflow::agents_running(app) < crate::workflow::parallel_agents(app)
+        && running_job(app, key).is_none()
 }
 
-/// Starts waiting turns as agents come free. Called every frame.
+/// Starts waiting turns as agents come free, in the order they were sent, and
+/// lets Recipe Builder's waiting apps have the slots a conversation freed.
+/// Called every frame.
 pub fn poll(app: &mut StudioApp) {
     sync(app);
     follow_open_recipe(app);
-    while !app.chat.queue.is_empty() && can_start(app) {
-        let q = app.chat.queue.pop_front().unwrap();
+    while let Some(pos) = app.chat.queue.iter().position(|q| can_start(app, &q.key)) {
+        let q = app.chat.queue.remove(pos).unwrap();
         start_now(app, q);
+    }
+    let parallel = crate::workflow::parallel_agents(app);
+    if parallel > 1 && !app.batch.queue.is_empty() && crate::workflow::agents_running(app) < parallel {
+        super::batch::start_next(app);
     }
 }
 
@@ -421,7 +432,7 @@ fn send(app: &mut StudioApp, key: &str, recipe: Option<String>, task: AgentTask,
     save(app, i);
     app.agent.draft.clear_prompt();
     let q = QueuedTurn { key: key.to_string(), task, tests };
-    if can_start(app) {
+    if can_start(app, key) {
         start_now(app, q);
     } else {
         app.chat.queue.push_back(q);
@@ -471,6 +482,42 @@ pub fn shortcut(app: &mut StudioApp, ctx: &egui::Context) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::I)) {
         app.chat.open = !app.chat.open;
         app.chat.focus_composer = app.chat.open;
+    }
+}
+
+/// With the panel closed, the status bar shows the conversations' dots, so
+/// work going on elsewhere stays in sight. A dot opens its conversation.
+pub fn status_dots(app: &mut StudioApp, ui: &mut Ui) {
+    if app.chat.open {
+        return;
+    }
+    const SHOWN: usize = 6;
+    let dots: Vec<_> = dots(app).into_iter().filter(|(_, _, s)| *s != Status::Idle).collect();
+    if dots.is_empty() {
+        return;
+    }
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (key, title, status) in dots.iter().take(SHOWN) {
+            if theme::status_dot(ui, *status, false, title).clicked() {
+                pick = Some(key.clone());
+            }
+        }
+        if dots.len() > SHOWN {
+            let rest = dots[SHOWN..].iter().map(|(_, t, s)| format!("{t} · {}", s.label())).collect::<Vec<_>>().join("\n");
+            if ui.add(egui::Button::new(RichText::new(format!("+{}", dots.len() - SHOWN)).small()).frame_when_inactive(false))
+                .on_hover_text(rest).clicked()
+            {
+                app.chat.open = true;
+            }
+        }
+    });
+    if let Some(key) = pick {
+        app.chat.open = true;
+        app.chat.selected = Some(key);
+        app.chat.earlier = 0;
+        app.chat.focus_composer = true;
     }
 }
 
@@ -1023,12 +1070,40 @@ mod tests {
         assert!(dots(&app).iter().any(|(k, _, s)| k == "quiet" && *s == Status::Idle));
     }
 
+    /// A running agent job, as if a CLI were working; keep the feed to end it.
+    fn fake_agent(app: &mut StudioApp) -> (u64, ystudio_core::process::Feed) {
+        let spec = ProcessSpec::new("fake agent", "agent", &app.ws.as_ref().unwrap().root);
+        let (proc, feed) = ystudio_core::process::RunningProcess::remote(spec, "test", None, Box::new(|| {}));
+        let kind = crate::app::JobKind::Agent { before: ystudio_core::agent::Snapshot::default(), batch_item: None, verification: None };
+        (app.add_job(proc, kind), feed)
+    }
+
+    #[test]
+    fn conversations_share_the_agent_slots_one_turn_each() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        app.settings.agent_parallel = 2;
+        let (job, _feed) = fake_agent(&mut app);
+        bind(&mut app, "7zip", Some(job));
+        // 7zip already has a turn running; another conversation may start.
+        assert!(!can_start(&app, "7zip"));
+        assert!(can_start(&app, "notepadplusplus"));
+        let (_other, _feed2) = fake_agent(&mut app);
+        assert!(!can_start(&app, "notepadplusplus"), "both slots are taken");
+        app.settings.agent_parallel = 3;
+        assert!(can_start(&app, "notepadplusplus"));
+        // Work that must run alone holds every conversation.
+        app.bench.live_modal = true;
+        assert!(!can_start(&app, "notepadplusplus"));
+    }
+
     #[test]
     fn a_message_waits_while_another_agent_works_and_is_recorded_at_once() {
         let (_dir, mut app) = fake_app();
         sync(&mut app);
-        // Something else keeps the agent busy.
-        app.batch.queue.push_back(0);
+        // Another agent holds the only slot.
+        app.settings.agent_parallel = 1;
+        let (_job, _feed) = fake_agent(&mut app);
         send(&mut app, "app", Some("app".into()), AgentTask::Freeform { prompt: "Use the MSI".into(), recipe: Some("app".into()) }, "Use the MSI".into(), false);
         assert_eq!(app.chat.queue.len(), 1);
         let t = app.chat.threads.iter().find(|t| t.key == "app").unwrap();
@@ -1077,4 +1152,5 @@ mod tests {
         assert_eq!(saved.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(), ["app-two"]);
     }
 }
+
 

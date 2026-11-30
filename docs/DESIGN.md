@@ -128,9 +128,13 @@ the Studio's PID to exit, runs `msiexec /i … /passive` elevated (`-Verb RunAs`
 the Studio again with `--updated <exit code> <log>`, which the new process reports in the
 status bar.
 
-Only one agent process runs at a time, whether it came from the Agent view, a batch, or an extraction,
-except in Multi-agent mode, where Recipe Builder runs several authoring and repair agents at once
-(see *Test and repair* below). Harness runs are always one at a time.
+Several agents run at once, up to Settings' *Agents at once* (`workflow::parallel_agents`, default 3,
+at most 8, on every backend). Chat turns, Recipe Builder's authoring agents, repairs and request-list
+extraction share these slots (`workflow::agents_running`): a chat message, a Builder app or a repair
+waits for a free one, and each conversation has at most one turn running. Work that must run alone
+(`workflow::exclusive_busy`: tenant runs, the Test tab's own checks and live tests, a plugin's local
+install, an open consent dialog) holds every new agent. Harness runs are always one at a time; every
+request joins the one test coordinator rather than replacing it (see *Test and repair* below).
 
 Claude Code runs with `--output-format stream-json --verbose`. `agent_stream::claude_lines`
 renders each event as the pump reads it: assistant text as output, thinking as `Stream::Thinking`
@@ -219,9 +223,8 @@ is `Pass`; it has not tested uninstall, post-uninstall detection or residue.
    The run is a **test coordinator**: test requests queue in arrival order and the harness
    takes one app at a time, because Windows runs one installation at a time. A recipe that
    fails leaves the harness for a repair agent. Normally the harness waits and retests it
-   next. In **Multi-agent mode** (`workflow::parallel_agents`: the setting, a backend with
-   multi-agent support, and *N apps at once*, default 3, at most 8) Recipe Builder researches
-   up to N apps at once: `batch::start_next` fills every free agent slot, each finished authoring
+   next. With more than one of *Agents at once* (the default is 3) Recipe Builder researches
+   up to that many apps at once, beside any chat turns: `batch::start_next` fills every free agent slot, each finished authoring
    agent hands its recipe to the coordinator (`workflow::enqueue`) and its slot takes the next
    app, and repairs share the slots (a repair waits for a free one). The harness moves on to
    the next queued app while a recipe is repaired, and the repaired recipe rejoins the back of
@@ -229,6 +232,17 @@ is `Pass`; it has not tested uninstall, post-uninstall detection or residue.
    start subagents. With several agents writing at once, a finished item takes recipes from
    the workspace diff only when they are its own; the others come from its `STUDIO-RECIPES:`
    line. The progress line lists what is testing, waiting, being repaired and researching.
+
+   Live testing is decided per recipe (`TestJob::live`), not per run: a recipe that joins a
+   running coordinator (a chat turn, a list run started meanwhile) gets a live test only with the
+   consent given for it, never with the consent another request gave for its own recipes. Whether
+   a failure goes to a repair agent is per recipe too (`TestJob::repair`).
+
+   In the working list each item shows a status dot instead of a word (the wording is its
+   tooltip, and the overview table keeps it as a badge). A conversation about the item's recipe
+   that is working, queued or waiting for the user outranks what the list recorded. With the chat
+   closed, the status bar shows the dots of conversations that are not idle, up to six (`+N` for the
+   rest); a dot opens its conversation.
 7. **Retest a batch.** `Test selected batch` gathers every included software item's
    recipe ids, deduplicates them while preserving all ticket associations, and runs
    checks sequentially without editing recipes. Failure stops that recipe, not the
