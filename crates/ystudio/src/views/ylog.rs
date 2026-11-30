@@ -205,7 +205,7 @@ fn failures(app: &mut StudioApp, ui: &mut Ui, report: &Report) {
                         ui.add(egui::Label::new(RichText::new(&a.id).small().weak()).truncate());
                     }
                 });
-                let (stage, message) = a.failure().unwrap_or_default();
+                let (stage, message) = a.failure_summary().unwrap_or_default();
                 ui.label(stage);
                 let kind = a.kind();
                 let color = match kind { Kind::Recipe => theme::accent(), Kind::Transient => theme::blue(), Kind::Environment => theme::grey() };
@@ -233,7 +233,7 @@ fn add_picked(app: &mut StudioApp, check: bool) {
     for a in report.failed().filter(|a| picked.contains(&a.id)) {
         let Some(id) = recipe_id(app, a) else { continue };
         let evidence = ylog::evidence(&report, a);
-        let (stage, message) = a.failure().unwrap_or_default();
+        let (stage, message) = a.failure_summary().unwrap_or_default();
         let first = message.lines().next().unwrap_or_default().to_string();
         super::chat::say(app, &id, Role::Studio, format!("Failed in the Yardstick run of {} at {stage}: {first}", report.start), Detail::Evidence { label: "YLog".into() });
         // A Fix sent from the chat carries the same lines.

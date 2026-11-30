@@ -877,29 +877,37 @@ fn message(app: &mut StudioApp, ui: &mut Ui, m: &chat::Message, open: bool, acti
 }
 
 /// A row of checks: each a glyph in its signal colour and the check's name.
+/// Each check is one block, moved whole to the next line when it doesn't fit,
+/// so the row never grows wider than the panel.
 fn check_chips(ui: &mut Ui, checks: &[Check]) {
+    const GLYPH: f32 = 12.0;
+    const GAP: f32 = 4.0;
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
+        let row_start = ui.max_rect().left();
         for c in checks {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                match c.outcome {
-                    Outcome::Running => {
-                        let (rect, _) = ui.allocate_exact_size(vec2(12.0, 14.0), egui::Sense::hover());
-                        theme::paint_status_dot(ui, rect.center(), Status::Working);
-                    }
-                    other => {
-                        let (glyph, color) = match other {
-                            Outcome::Pass => (theme::icon::CHECK, theme::green()),
-                            Outcome::Warn => (theme::icon::WARNING, theme::amber()),
-                            Outcome::Fail => (theme::icon::CLOSE, theme::red()),
-                            _ => (theme::icon::REMOVE, theme::grey()),
-                        };
-                        ui.label(RichText::new(glyph).family(theme::icon_family()).small().color(color));
-                    }
+            let name = ui.painter().layout_no_wrap(c.name.clone(), font.clone(), text_color);
+            let size = vec2(GLYPH + GAP + name.size().x, name.size().y.max(14.0));
+            if ui.cursor().min.x > row_start + 1.0 && ui.available_width() < size.x {
+                ui.end_row();
+            }
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let glyph_center = egui::pos2(rect.left() + GLYPH / 2.0, rect.center().y);
+            match c.outcome {
+                Outcome::Running => theme::paint_status_dot(ui, glyph_center, Status::Working),
+                other => {
+                    let (glyph, color) = match other {
+                        Outcome::Pass => (theme::icon::CHECK, theme::green()),
+                        Outcome::Warn => (theme::icon::WARNING, theme::amber()),
+                        Outcome::Fail => (theme::icon::CLOSE, theme::red()),
+                        _ => (theme::icon::REMOVE, theme::grey()),
+                    };
+                    ui.painter().text(glyph_center, egui::Align2::CENTER_CENTER, glyph, egui::FontId::new(font.size, theme::icon_family()), color);
                 }
-                ui.label(RichText::new(&c.name).small());
-            });
+            }
+            ui.painter().galley(egui::pos2(rect.left() + GLYPH + GAP, rect.center().y - name.size().y / 2.0), name, text_color);
         }
     });
 }
