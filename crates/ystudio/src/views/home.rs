@@ -64,6 +64,9 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         if plugin_activity_card(app, ui) {
             ui.add_space(theme::CARD_GAP);
         }
+        if others_card(app, ui) {
+            ui.add_space(theme::CARD_GAP);
+        }
         if app.ws.is_some() {
             launcher(app, ui);
             ui.add_space(theme::CARD_GAP);
@@ -89,6 +92,48 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         }
         ui.add_space(8.0);
     });
+}
+
+/// Recipe pull requests other people opened, waiting to be tested.
+fn others_card(app: &mut StudioApp, ui: &mut Ui) -> bool {
+    if !app.writable() {
+        return false;
+    }
+    if !app.promote.others.loaded {
+        super::others::refresh(app);
+        return false;
+    }
+    let prs = app.promote.others.prs.clone();
+    if prs.is_empty() {
+        return false;
+    }
+    let mut open = false;
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            theme::section_heading(ui, "Pull requests from others");
+            theme::badge(ui, format!("{} open", prs.len()), theme::blue());
+        });
+        ui.label(RichText::new("Recipe changes other people proposed. Bring one in from Publish to test and repair it, then push the result back.").weak());
+        ui.add_space(8.0);
+        for pr in prs.iter().take(3) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("PR #{}", pr.number)).semibold());
+                ui.label(&pr.title);
+                if !pr.author.is_empty() {
+                    ui.label(RichText::new(format!("@{}", pr.author)).small().weak());
+                }
+            });
+        }
+        if prs.len() > 3 {
+            ui.label(RichText::new(format!("and {} more", prs.len() - 3)).small().weak());
+        }
+        ui.add_space(GROUP_GAP - 6.0);
+        open = ui.button(format!("{}  Open Publish", theme::icon::UPLOAD)).clicked();
+    });
+    if open {
+        app.view = crate::app::View::Promote;
+    }
+    true
 }
 
 /// Work that would otherwise require visiting each plugin tab to discover.
