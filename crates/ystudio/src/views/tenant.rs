@@ -465,6 +465,44 @@ fn open_run_modal(app: &mut StudioApp) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| r.id.clone());
     app.tenant_ui.modal = Some(RunModal { id: r.id.clone(), name, ack: false, force: false });
+    // The team's entries can change between runs, so read them fresh.
+    super::overrides::reload_team(app);
+}
+
+/// The overrides a run would apply, for the open workspace.
+fn run_options(app: &StudioApp, force: bool) -> RunOptions {
+    RunOptions { force_reupload: force, team: app.overrides_ui.team.clone().unwrap_or_default(), studio: app.settings.overrides.clone() }
+}
+
+/// What the dialog says about the overrides: the fields added over the site
+/// file, with their source. `Ok(false)` while the team's overrides are still
+/// being read; an error says why the run cannot be staged.
+fn overrides_section(app: &StudioApp, ui: &mut Ui, id: &str, name: &str) -> Result<bool, String> {
+    let (Some(team), false) = (&app.overrides_ui.team, app.overrides_ui.loading()) else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Reading the team's overrides…").small().weak());
+        });
+        return Ok(false);
+    };
+    let Some(ws) = &app.ws else { return Ok(false) };
+    let plan = run::planned_entry(ws, id, &run::test_display_name(name), &run_options(app, false)).map_err(|e| format!("{e:#}"))?;
+    let added: Vec<_> = plan.added().filter(|(_, s)| *s != ystudio_core::overrides::Source::TestRun).collect();
+    if !added.is_empty() {
+        ui.label(RichText::new("Also applied, over this site's overrides:").small());
+        egui::Grid::new("tenant-run-overrides").num_columns(3).spacing([12.0, 2.0]).show(ui, |ui| {
+            for (field, source) in added {
+                ui.label(RichText::new(field).small().monospace());
+                ui.label(RichText::new(plan.short_value(field)).small().monospace());
+                ui.label(RichText::new(source.label()).small().weak());
+                ui.end_row();
+            }
+        });
+    }
+    if matches!(team.origin, ystudio_core::overrides::TeamOrigin::Cache(_)) || team.note.is_some() {
+        ui.label(RichText::new(team.summary()).small().color(theme::amber()));
+    }
+    Ok(true)
 }
 
 /// The consent dialog in front of a tenant run. Selecting the option is not consent:
@@ -473,17 +511,16 @@ pub fn run_modal(app: &mut StudioApp, ctx: &egui::Context) {
     if app.tenant_ui.modal.is_none() {
         return;
     }
-    let readiness = run_readiness(app);
+    let mut readiness = run_readiness(app);
     let t = app.settings.tenant.clone();
+    let (modal_id, modal_name) = app.tenant_ui.modal.as_ref().map(|m| (m.id.clone(), m.name.clone())).unwrap_or_default();
     let mut start = false;
     let mut cancel = false;
-    let Some(m) = app.tenant_ui.modal.as_mut() else { return };
     egui::Modal::new(egui::Id::unique("tenant-run-modal")).show(ctx, |ui| {
         ui.set_max_width(580.0);
         ui.label(RichText::new("\u{E7BA}  Run on your tenant").heading().color(theme::amber()));
         ui.label(format!(
-            "This runs Yardstick for {} and UPLOADS it to your Intune tenant as a test app. Nothing is emailed and nothing is deleted.",
-            m.name
+            "This runs Yardstick for {modal_name} and UPLOADS it to your Intune tenant as a test app. Nothing is emailed and nothing is deleted."
         ));
         ui.add_space(6.0);
         let tenant_label = if t.tenant_name.trim().is_empty() { t.tenant_id.trim().to_string() } else { format!("{} ({})", t.tenant_name.trim(), t.tenant_id.trim()) };
@@ -494,7 +531,7 @@ pub fn run_modal(app: &mut StudioApp, ctx: &egui::Context) {
         egui::Grid::new("tenant-run-grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for (label, value) in [
                 ("Tenant", tenant_label),
-                ("App in Intune", run::test_display_name(&m.name)),
+                ("App in Intune", run::test_display_name(&modal_name)),
                 ("Assigned to", assigned),
                 ("Afterwards", match (t.after_run, t.ask_before_remove) {
                     (TenantAfterRun::Remove, true) => "You will be asked, then the test app is removed.",
@@ -511,11 +548,20 @@ pub fn run_modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.label(
             RichText::new(
                 "The test app has its own name, so it cannot change a real app's versions or assignments. \
-                 Studio temporarily adds an entry for this recipe to Local\\recipeOverrides.yaml, and puts the file back when the run ends.",
+                 Studio temporarily adds an entry for this recipe to Local\\recipeOverrides.yaml, with the team's entry and your own \
+                 overrides under the test name and groups, and puts the file back when the run ends.",
             )
             .small()
             .weak(),
         );
+        let staged = overrides_section(app, ui, &modal_id, &modal_name);
+        let overrides_ready = matches!(staged, Ok(true));
+        if readiness.is_ok()
+            && let Err(why) = staged
+        {
+            readiness = Err(why);
+        }
+        let Some(m) = app.tenant_ui.modal.as_mut() else { return };
         ui.separator();
         ui.checkbox(&mut m.force, "Upload even if Intune already has this version of the test app (-Force)");
         let who = if t.tenant_name.trim().is_empty() { t.tenant_id.trim() } else { t.tenant_name.trim() };
@@ -524,7 +570,7 @@ pub fn run_modal(app: &mut StudioApp, ctx: &egui::Context) {
             ui.label(RichText::new(why).small().color(theme::red()));
         }
         ui.horizontal(|ui| {
-            if theme::primary(ui, m.ack && readiness.is_ok(), RichText::new("Run on tenant")).clicked() {
+            if theme::primary(ui, m.ack && readiness.is_ok() && overrides_ready, RichText::new("Run on tenant")).clicked() {
                 start = true;
             }
             if ui.button("Cancel").clicked() {
@@ -554,7 +600,7 @@ pub fn run_modal(app: &mut StudioApp, ctx: &egui::Context) {
 
 fn start_run(app: &mut StudioApp, id: &str, force: bool, groups: &[tenant::GroupInfo]) {
     let Some(ws) = app.ws.clone() else { return };
-    let prepared = match run::run_spec(&ws, &app.settings.tenant, id, RunOptions { force_reupload: force }, groups, TenantConsent::Confirmed, &app.pwsh(), &tenant::work_dir()) {
+    let prepared = match run::run_spec(&ws, &app.settings.tenant, id, run_options(app, force), groups, TenantConsent::Confirmed, &app.pwsh(), &tenant::work_dir()) {
         Ok(p) => p,
         Err(e) => return app.error(format!("{e:#}")),
     };
@@ -850,6 +896,11 @@ mod tests {
         "problems": []}"##;
 
     /// Makes `fake_app`'s clone a trusted full instance with the feature switched on.
+    /// A team overrides mapping from YAML.
+    fn serde_yaml_entries(yaml: &str) -> ystudio_core::overrides::Mapping {
+        ystudio_core::overrides::parse_entries(yaml).unwrap()
+    }
+
     fn connect(dir: &tempfile::TempDir, app: &mut crate::app::StudioApp) {
         std::fs::create_dir_all(dir.path().join("Local")).unwrap();
         std::fs::write(dir.path().join("Local").join("preferences.yaml"), "defaultScopeTags: []\n").unwrap();
@@ -930,7 +981,14 @@ mod tests {
         std::fs::write(&report, r#"{"ok": false, "tenant": null, "groups": [], "checks": [{"id": "groups", "level": "Fail", "detail": "0 group(s) match 'Testers'"}]}"#).unwrap();
         super::check_finished(&mut app, true, &report);
         assert!(app.jobs.is_empty() && !overrides.exists() && app.tenant_ui.pending_run.is_none());
-        // A passed check: the run starts with the resolved id staged.
+        // A passed check: the run starts with the resolved id staged, and the
+        // team's entry and the developer's own overrides under it.
+        app.overrides_ui.set_team_for_tests(ystudio_core::overrides::TeamOverrides {
+            entries: serde_yaml_entries("app:\n  categories: [Shared]\n  scopeTags: [Team]\n"),
+            ..Default::default()
+        });
+        app.settings.overrides.all_recipes = "scopeTags: [Mine]\n".into();
+        app.settings.overrides.set_recipe("APP", "notes: just this one\n");
         app.tenant_ui.pending_run = Some(("app".into(), false));
         let passed = format!(
             r#"{{"ok": true, "tenant": {{"id": "11111111-2222-3333-4444-555555555555", "name": "Contoso"}}, "groups": [{{"input": "Testers", "id": "{TESTERS_ID}", "name": "Testers"}}], "checks": []}}"#
@@ -940,6 +998,10 @@ mod tests {
         let job = app.tenant_ui.job.expect("the run should have started after the check");
         let staged = std::fs::read_to_string(&overrides).unwrap();
         assert!(staged.contains(TESTERS_ID) && !staged.contains("- Testers"), "{staged}");
+        for want in ["- Shared", "- Mine", "notes: just this one"] {
+            assert!(staged.contains(want), "{want} missing from {staged}");
+        }
+        assert!(!staged.contains("- Team"), "yours win over the team's: {staged}");
         finish(&mut app, job);
         assert!(!overrides.exists(), "the overrides are put back");
     }
@@ -971,8 +1033,23 @@ mod tests {
         render(&mut app, "tenant-bench-card", 1400, 900);
         // The consent dialog.
         super::open_run_modal(&mut app);
+        assert!(app.overrides_ui.loading(), "opening the dialog reads the team's overrides again");
+        render(&mut app, "tenant-run-dialog-reading-team", 1400, 900);
+        app.overrides_ui.set_team_for_tests(Default::default());
         render(&mut app, "tenant-run-dialog", 1400, 900);
         render(&mut app, "tenant-run-dialog-narrow", 900, 600);
+        // With overrides from the team (an offline share) and from the developer.
+        app.overrides_ui.set_team_for_tests(ystudio_core::overrides::TeamOverrides {
+            entries: serde_yaml_entries("app:\n  categories: [Shared]\n"),
+            origin: ystudio_core::overrides::TeamOrigin::Cache(dir.path().join(r"Local\recipeOverrides.shared.yaml")),
+            note: Some("The team overrides file \\\\server\\share\\recipeOverrides.yaml could not be read.".into()),
+        });
+        app.settings.overrides.all_recipes = "scopeTags: [Workstations, Labs]\n".into();
+        render(&mut app, "tenant-run-dialog-overrides", 1400, 900);
+        // A broken override of yours refuses the run in the dialog.
+        app.settings.overrides.all_recipes = "displayName: Real\n".into();
+        render(&mut app, "tenant-run-dialog-bad-override", 1400, 900);
+        app.settings.overrides.all_recipes.clear();
         app.tenant_ui.modal = None;
         // A passed run, then a failed one.
         let passed: RunResult = serde_json::from_str(PASSED).unwrap();

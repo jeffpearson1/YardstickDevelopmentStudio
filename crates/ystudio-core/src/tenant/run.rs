@@ -13,7 +13,9 @@
 //!    test groups over whatever the recipe says, and switches supersedence and
 //!    auto-update off. The original file is backed up byte for byte and put back
 //!    afterwards, and a marker lets the next Studio start put it back if this
-//!    one died mid-run.
+//!    one died mid-run. The entry also carries the team's shared entry for the
+//!    recipe and the developer's own overrides (see [`crate::overrides`]), under
+//!    the forced fields, which nothing can override.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ use serde_yaml::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
 use super::{GroupInfo, TenantInfo, ensure_ready};
+use crate::overrides::{self, Layered, StudioOverrides, TeamOverrides};
 use crate::process::ProcessSpec;
 use crate::recipe::{RecipeDoc, is_valid_id};
 use crate::settings::TenantSettings;
@@ -55,10 +58,15 @@ pub enum TenantConsent {
     Confirmed,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     /// `-Force`: upload even if Intune already has this version of the test app.
     pub force_reupload: bool,
+    /// The team's shared overrides, from [`crate::overrides::load_team`]. A
+    /// tenant run has `syncSharedContent` off, so Yardstick would not apply them.
+    pub team: TeamOverrides,
+    /// The developer's own overrides, from the settings.
+    pub studio: StudioOverrides,
 }
 
 /// A prepared run: the process to start and where it will write its result.
@@ -143,7 +151,7 @@ pub fn run_spec(
     std::fs::write(&input, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", input.display()))?;
 
     // Last, so nothing above can fail with the overrides already changed.
-    stage_overrides(ws, &dir, recipe_id, &app_name, &groups)?;
+    stage_overrides(ws, &dir, recipe_id, &app_name, &groups, &options)?;
 
     let spec = ProcessSpec::new(format!("Tenant run: {recipe_id}"), pwsh, &ws.root)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
@@ -193,15 +201,24 @@ struct Marker {
     staged_sha: String,
 }
 
-/// Writes the recipe's temporary override entry, after saving the file as it was.
-fn stage_overrides(ws: &Workspace, dir: &Path, recipe_id: &str, app_name: &str, groups: &[String]) -> Result<()> {
-    let path = overrides_path(ws);
-    let original = match std::fs::read(&path) {
+/// The fields a tenant run forces, over every other layer.
+fn forced_fields(app_name: &str, groups: &[String]) -> Mapping {
+    let mut m = Mapping::new();
+    m.insert("displayName".into(), Value::String(app_name.to_string()));
+    m.insert("defaultDeploymentGroups".into(), Value::Sequence(groups.iter().cloned().map(Value::String).collect()));
+    m.insert("supersedence".into(), Value::Bool(false));
+    m.insert("autoUpdateOnAssignment".into(), Value::Bool(false));
+    m
+}
+
+/// The overrides file as it is now (`None` if missing) and its mapping.
+fn read_site(path: &Path) -> Result<(Option<Vec<u8>>, Mapping)> {
+    let original = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut root = match &original {
+    let root = match &original {
         None => Mapping::new(),
         Some(bytes) => match serde_yaml::from_slice::<Value>(strip_bom(bytes)).with_context(|| format!("{} is not valid YAML, so a test override cannot be added", path.display()))? {
             Value::Null => Mapping::new(),
@@ -209,21 +226,27 @@ fn stage_overrides(ws: &Workspace, dir: &Path, recipe_id: &str, app_name: &str, 
             _ => bail!("{} is not a mapping of recipe ids, so a test override cannot be added.", path.display()),
         },
     };
+    Ok((original, root))
+}
+
+/// The entry a tenant run of `recipe_id` would stage, with where each field
+/// comes from, for showing before the run. Reads the site file; the team's
+/// entries come in `options`.
+pub fn planned_entry(ws: &Workspace, recipe_id: &str, app_name: &str, options: &RunOptions) -> Result<Layered> {
+    let (_, root) = read_site(&overrides_path(ws))?;
+    let site = overrides::entry_for(&root, recipe_id, "site overrides")?;
+    overrides::layer(options.team.entry(recipe_id), site, &options.studio, recipe_id, &forced_fields(app_name, &[]))
+}
+
+/// Writes the recipe's temporary override entry, after saving the file as it was.
+fn stage_overrides(ws: &Workspace, dir: &Path, recipe_id: &str, app_name: &str, groups: &[String], options: &RunOptions) -> Result<()> {
+    let path = overrides_path(ws);
+    let (original, mut root) = read_site(&path)?;
     let existing_key = root.keys().find(|k| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(recipe_id))).cloned();
     let key = existing_key.unwrap_or_else(|| Value::String(recipe_id.to_string()));
-    let mut entry = match root.get(&key) {
-        None | Some(Value::Null) => Mapping::new(),
-        Some(Value::Mapping(m)) => m.clone(),
-        Some(_) => bail!("The override entry for '{recipe_id}' is not a mapping."),
-    };
-    if entry.contains_key("variantOf") {
-        bail!("'{recipe_id}' is defined as a variant in the overrides file, which a tenant run does not support.");
-    }
-    entry.insert("displayName".into(), Value::String(app_name.to_string()));
-    entry.insert("defaultDeploymentGroups".into(), Value::Sequence(groups.iter().cloned().map(Value::String).collect()));
-    entry.insert("supersedence".into(), Value::Bool(false));
-    entry.insert("autoUpdateOnAssignment".into(), Value::Bool(false));
-    root.insert(key, Value::Mapping(entry));
+    let site = overrides::entry_for(&root, recipe_id, "site overrides")?;
+    let layered = overrides::layer(options.team.entry(recipe_id), site, &options.studio, recipe_id, &forced_fields(app_name, groups))?;
+    root.insert(key, Value::Mapping(layered.entry));
     let staged = serde_yaml::to_string(&Value::Mapping(root))?;
 
     let backup = dir.join(BACKUP);
@@ -720,7 +743,7 @@ mod tests {
         assert_eq!(input["groups"][0], GROUP_ID);
         assert_eq!(std::fs::read_to_string(prepared.dir.join(RUN_FILE)).unwrap(), RUN_SCRIPT);
         // -Force only when asked, and the unassigned modes send no groups.
-        let forced = run_spec(&ws, &enabled(), "app", RunOptions { force_reupload: true }, &resolved(), TenantConsent::Confirmed, Path::new("pwsh"), base.path()).unwrap();
+        let forced = run_spec(&ws, &enabled(), "app", RunOptions { force_reupload: true, ..Default::default() }, &resolved(), TenantConsent::Confirmed, Path::new("pwsh"), base.path()).unwrap();
         let forced_input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(forced.dir.join("input.json")).unwrap()).unwrap();
         assert_eq!(forced_input["force"], true);
         restore_overrides(&forced.dir).unwrap();
@@ -814,6 +837,50 @@ mod tests {
         let ok = run(&ws, &enabled(), base.path(), TenantConsent::Confirmed).unwrap();
         restore_overrides(&ok.dir).unwrap();
         assert_eq!(overrides(&ws), "# nothing yet\n");
+    }
+
+    #[test]
+    fn team_and_studio_overrides_are_staged_under_the_forced_fields() {
+        let (_d, ws) = connected();
+        let base = tempfile::tempdir().unwrap();
+        let original = "app:\n  owner: Site\n  notes: from the site\n";
+        std::fs::write(overrides_path(&ws), original).unwrap();
+        let team = TeamOverrides { entries: serde_yaml::from_str("APP:\n  scopeTags: [Team]\n  owner: Team\n  categories: [Shared]\n").unwrap(), ..Default::default() };
+        let mut studio = StudioOverrides { all_recipes: "scopeTags: [Mine]\n".into(), ..Default::default() };
+        studio.set_recipe("app", "notes: just this one\n");
+        let options = RunOptions { team, studio, ..Default::default() };
+
+        let plan = planned_entry(&ws, "app", "YDS TEST - 7-Zip", &options).unwrap();
+        let added: Vec<(&str, overrides::Source)> = plan.added().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert!(added.contains(&("scopeTags", overrides::Source::AllRecipes)), "{added:?}");
+        assert!(added.contains(&("categories", overrides::Source::Team)));
+        assert!(added.contains(&("notes", overrides::Source::ThisRecipe)));
+        assert!(!added.iter().any(|(n, _)| *n == "owner"), "the site's own value is not news");
+
+        let p = run_spec(&ws, &enabled(), "app", options, &resolved(), TenantConsent::Confirmed, Path::new("pwsh"), base.path()).unwrap();
+        let staged: Value = serde_yaml::from_str(&overrides(&ws)).unwrap();
+        let e = &staged["app"];
+        assert_eq!(e["scopeTags"], serde_yaml::from_str::<Value>("[Mine]").unwrap());
+        assert_eq!(e["owner"], "Site");
+        assert_eq!(e["categories"], serde_yaml::from_str::<Value>("[Shared]").unwrap());
+        assert_eq!(e["notes"], "just this one");
+        assert_eq!(e["displayName"], "YDS TEST - 7-Zip");
+        assert_eq!(e["defaultDeploymentGroups"], serde_yaml::from_str::<Value>(&format!("[{GROUP_ID}]")).unwrap());
+        assert_eq!(restore_overrides(&p.dir).unwrap(), Restored::Restored);
+        assert_eq!(overrides(&ws), original);
+    }
+
+    #[test]
+    fn a_team_variant_or_a_broken_studio_override_stages_nothing() {
+        let (_d, ws) = connected();
+        let base = tempfile::tempdir().unwrap();
+        let team = TeamOverrides { entries: serde_yaml::from_str("app:\n  variantOf: other\n").unwrap(), ..Default::default() };
+        let err = run_spec(&ws, &enabled(), "app", RunOptions { team, ..Default::default() }, &resolved(), TenantConsent::Confirmed, Path::new("pwsh"), base.path());
+        assert!(format!("{:#}", err.err().unwrap()).contains("variant in the team overrides"));
+        let studio = StudioOverrides { all_recipes: "displayName: Real App\n".into(), ..Default::default() };
+        let err = run_spec(&ws, &enabled(), "app", RunOptions { studio, ..Default::default() }, &resolved(), TenantConsent::Confirmed, Path::new("pwsh"), base.path());
+        assert!(format!("{:#}", err.err().unwrap()).contains("set by a tenant run"));
+        assert!(!overrides_path(&ws).exists());
     }
 
     #[test]

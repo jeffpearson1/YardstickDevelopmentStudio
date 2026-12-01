@@ -169,6 +169,9 @@ pub struct Workspace {
     /// `SoftwareDropbox` in preferences: where licensed media for
     /// `manualDownload` recipes is staged. Without it those recipes cannot be tested.
     pub software_dropbox: Option<PathBuf>,
+    /// `SharedRecipeOverrides` in preferences, as written: the team's overrides
+    /// file (or a folder holding one). See `overrides::resolve_shared_file`.
+    pub shared_recipe_overrides: Option<String>,
 }
 
 /// Parses the flat `@{ Key = 'value' }` hashtable in `Yardstick.Project.psd1`.
@@ -210,9 +213,10 @@ impl Workspace {
         };
         let shared_icons = path("SharedIcons");
         let software_dropbox = path("SoftwareDropbox");
+        let shared_recipe_overrides = path("SharedRecipeOverrides").map(|p| p.to_string_lossy().into_owned());
 
         let kind = classify(root, prefs.is_some(), development_only, production_paths, trusted_dev_paths);
-        Ok(Workspace { root: root.to_path_buf(), layout, kind, development_only, sync_shared_content, shared_icons, software_dropbox })
+        Ok(Workspace { root: root.to_path_buf(), layout, kind, development_only, sync_shared_content, shared_icons, software_dropbox, shared_recipe_overrides })
     }
 
     pub fn is_writable(&self) -> bool {

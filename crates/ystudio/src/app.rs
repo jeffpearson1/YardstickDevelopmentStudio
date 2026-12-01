@@ -400,6 +400,7 @@ pub struct StudioApp {
     pub settings_ui: views::settings::SettingsState,
     pub setup: views::setup::SetupState,
     pub tenant_ui: views::tenant::TenantState,
+    pub overrides_ui: views::overrides::OverridesState,
     pub tools: views::tools::ToolsState,
     /// The UAC prompt was just answered: bring the window back to the front,
     /// which the prompt and the hidden worker took the foreground from.
@@ -458,7 +459,7 @@ impl StudioApp {
         let mut settings = Settings::default();
         settings.set_working_repo("test://no-network");
         let mut app = Self {
-            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), settings,
+            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), overrides_ui: Default::default(), settings,
             ws: Some(ws), ws_error: None, view: View::Batch, recipes: Vec::new(),
             ws_cache: WsCache::default(), recipe: None, jobs: Vec::new(), next_job: 1,
             console_job: None, console_open: false, waker: Arc::new(|| {}),
@@ -502,6 +503,7 @@ impl StudioApp {
             settings_ui: views::settings::SettingsState::new(&settings),
             setup: Default::default(),
             tenant_ui: Default::default(),
+            overrides_ui: Default::default(),
             settings,
             ws: None,
             ws_error: None,
@@ -2210,6 +2212,7 @@ impl StudioApp {
         self.poll_jobs();
         views::update::poll(self);
         views::plugins::poll(self);
+        views::overrides::poll(self);
         views::tools::poll(self, &ctx);
         if std::mem::take(&mut self.refocus) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
