@@ -470,7 +470,7 @@ fn open_run_modal(app: &mut StudioApp) {
 }
 
 /// The overrides a run would apply, for the open workspace.
-fn run_options(app: &StudioApp, force: bool) -> RunOptions {
+pub(crate) fn run_options(app: &StudioApp, force: bool) -> RunOptions {
     RunOptions { force_reupload: force, team: app.overrides_ui.team.clone().unwrap_or_default(), studio: app.settings.overrides.clone() }
 }
 

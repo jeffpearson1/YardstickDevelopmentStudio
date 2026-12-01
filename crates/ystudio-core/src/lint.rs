@@ -305,7 +305,8 @@ pub fn lint(own: &RecipeDoc, ctx: &LintContext) -> Vec<Diagnostic> {
         out.push(Diagnostic::new(
             Severity::Warning,
             Some("scopeTags"),
-            "scopeTags are tenant-specific; put them in Local\\recipeOverrides.yaml keyed by recipe id.",
+            "scopeTags are tenant-specific; put them in Local\\recipeOverrides.yaml keyed by recipe id. \
+             For your own tenant runs, use the recipe's overrides on the Test tab or Settings → Recipe overrides.",
             false,
         ));
     }

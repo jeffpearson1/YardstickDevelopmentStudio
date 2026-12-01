@@ -154,12 +154,20 @@ impl Layered {
 
     /// `field`'s value on one short line, for display.
     pub fn short_value(&self, field: &str) -> String {
-        let text = match self.entry.get(field) {
-            None => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => serde_json::to_string(other).unwrap_or_default(),
-        };
-        if text.chars().count() > 60 { format!("{}…", text.chars().take(59).collect::<String>()) } else { text }
+        self.entry.get(field).map(short).unwrap_or_default()
+    }
+
+    /// One row per field, with the recipe's own value it replaces, if any.
+    pub fn rows(&self, recipe: Option<&crate::recipe::RecipeDoc>) -> Vec<EffectiveRow> {
+        self.sources
+            .iter()
+            .map(|(field, source)| EffectiveRow {
+                field: field.clone(),
+                value: self.short_value(field),
+                source: *source,
+                replaces: recipe.and_then(|r| r.get_ci(field)).map(short),
+            })
+            .collect()
     }
 
     /// The fields that came from somewhere other than the site file, which
@@ -167,6 +175,32 @@ impl Layered {
     pub fn added(&self) -> impl Iterator<Item = &(String, Source)> {
         self.sources.iter().filter(|(_, s)| *s != Source::Site)
     }
+}
+
+/// One field of the entry a run would stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveRow {
+    pub field: String,
+    /// The value, on one short line.
+    pub value: String,
+    pub source: Source,
+    /// The recipe's own value it replaces, on one short line.
+    pub replaces: Option<String>,
+}
+
+/// A value on one short line, for display.
+pub fn short(v: &Value) -> String {
+    let text = match v {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let text = text.replace(['\r', '\n'], " ");
+    if text.chars().count() > 60 { format!("{}…", text.chars().take(59).collect::<String>()) } else { text }
+}
+
+/// An entry's fields as YAML, for starting an editor from them.
+pub fn fields_to_yaml(fields: &Mapping) -> String {
+    if fields.is_empty() { String::new() } else { serde_yaml::to_string(fields).unwrap_or_default() }
 }
 
 /// The entry for `recipe_id` in a mapping of recipe id to fields, matched
@@ -388,6 +422,22 @@ mod tests {
             ]
         );
         assert_eq!(l.added().count(), 4);
+    }
+
+    #[test]
+    fn rows_name_the_recipe_value_each_field_replaces() {
+        let recipe = crate::recipe::RecipeDoc::parse("id: app\ndisplayName: 7-Zip\nscopeTags: [Default]\ninstallCommand: |\n  setup.exe\n  /S\n").unwrap();
+        let team = map("installCommand: |\n  setup.exe\n  /quiet\n");
+        let studio = StudioOverrides { all_recipes: "scopeTags: [Mine]\nnotes: dev\n".into(), ..Default::default() };
+        let l = layer(Some(&team), None, &studio, "app", &map("displayName: YDS TEST - 7-Zip\n")).unwrap();
+        let rows = l.rows(Some(&recipe));
+        let row = |f: &str| rows.iter().find(|r| r.field == f).unwrap().clone();
+        assert_eq!(row("scopeTags"), EffectiveRow { field: "scopeTags".into(), value: r#"["Mine"]"#.into(), source: Source::AllRecipes, replaces: Some(r#"["Default"]"#.into()) });
+        assert_eq!(row("installCommand").value, "setup.exe /quiet ", "one line");
+        assert_eq!(row("notes").replaces, None);
+        assert_eq!(row("displayName").replaces.as_deref(), Some("7-Zip"));
+        assert_eq!(fields_to_yaml(&team), "installCommand: |\n  setup.exe\n  /quiet\n");
+        assert_eq!(fields_to_yaml(&Mapping::new()), "");
     }
 
     #[test]
