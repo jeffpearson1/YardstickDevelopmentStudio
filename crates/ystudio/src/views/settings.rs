@@ -23,6 +23,9 @@ pub struct SettingsState {
     models: HashMap<AgentBackend, Models>,
     /// "Other…" was picked: the model is typed in.
     custom_model: bool,
+    /// The URL typed into Repositories > Add.
+    new_repo: String,
+    new_repo_error: Option<String>,
 }
 
 enum Models {
@@ -40,6 +43,8 @@ impl SettingsState {
             tools: None,
             models: HashMap::new(),
             custom_model: false,
+            new_repo: String::new(),
+            new_repo_error: None,
         };
         s.sync(settings);
         s
@@ -118,6 +123,8 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         ui.add_space(theme::CARD_GAP);
         folders_card(app, ui);
         ui.add_space(theme::CARD_GAP);
+        repositories_card(app, ui);
+        ui.add_space(theme::CARD_GAP);
         super::tenant::card(app, ui);
         ui.add_space(theme::CARD_GAP);
         tools_card(app, ui);
@@ -169,6 +176,79 @@ fn folders_card(app: &mut StudioApp, ui: &mut Ui) {
                 app.settings_ui.sync(&app.settings);
             }
         });
+    });
+}
+
+/// The repositories the Studio works against. The working one is where pull
+/// requests are opened and listed, and what Clone and the sign-in checks use.
+fn repositories_card(app: &mut StudioApp, ui: &mut Ui) {
+    theme::card(ui, |ui| {
+        theme::section_heading(ui, "Repositories");
+        ui.label(
+            RichText::new("Pull requests are opened and listed in the working repository. Clone and the GitHub sign-in checks use it too.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(GROUP_GAP - 6.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let mut working = None;
+        let mut remove = None;
+        let mut save = false;
+        let only_one = app.settings.repositories.len() < 2;
+        let current = app.settings.repo_url.clone();
+        egui::Grid::new("settings-repos").num_columns(4).spacing([12.0, 8.0]).show(ui, |ui| {
+            for (i, r) in app.settings.repositories.iter_mut().enumerate() {
+                let on = ystudio_core::settings::same_repo(&r.url, &current);
+                if ui.radio(on, "").on_hover_text("Make this the working repository").clicked() && !on {
+                    working = Some(r.url.clone());
+                }
+                let hint = ystudio_core::settings::RepoEntry::new(&r.url).display();
+                let label = ui.add_sized([200.0, 26.0], egui::TextEdit::singleline(&mut r.label).hint_text(hint)).on_hover_text("Display name");
+                save |= label.lost_focus();
+                ui.label(RichText::new(&r.url).monospace().weak());
+                if on {
+                    ui.label(RichText::new("Working").small().color(theme::accent()));
+                } else if !only_one && ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            app.settings.repositories.remove(i);
+            save = true;
+        }
+        ui.horizontal(|ui| {
+            let st = &mut app.settings_ui;
+            let field = ui.add(egui::TextEdit::singleline(&mut st.new_repo).hint_text("https://github.com/owner/repo").desired_width(320.0));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.add_enabled(!st.new_repo.trim().is_empty(), egui::Button::new("\u{E710}  Add")).clicked() || enter) && !st.new_repo.trim().is_empty() {
+                let url = st.new_repo.trim().to_string();
+                if ystudio_core::promote::web_url(&url).is_none() {
+                    st.new_repo_error = Some(format!("'{url}' is not a GitHub-style repository URL (https://host/owner/repo or git@host:owner/repo)."));
+                } else if app.settings.repositories.iter().any(|r| ystudio_core::settings::same_repo(&r.url, &url)) {
+                    st.new_repo_error = Some("That repository is already in the list.".into());
+                } else {
+                    app.settings.repositories.push(ystudio_core::settings::RepoEntry::new(&url));
+                    st.new_repo.clear();
+                    st.new_repo_error = None;
+                    save = true;
+                }
+            }
+        });
+        if let Some(e) = &app.settings_ui.new_repo_error {
+            ui.colored_label(theme::red(), e);
+        }
+        if let Some(url) = working {
+            app.settings.set_working_repo(&url);
+            save = true;
+        }
+        if save {
+            app.settings.normalize_repositories();
+            app.save_settings();
+        }
     });
 }
 

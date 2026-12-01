@@ -1535,6 +1535,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         app.view = crate::app::View::Recipes;
         render(&mut app, "recipes-complete-update-banner", 1400, 900);
         app.view = crate::app::View::Settings;
+        app.settings.repositories.push(ystudio_core::settings::RepoEntry { url: "https://github.com/acme/Yardstick".into(), label: "Acme".into() });
         render(&mut app, "settings", 1400, 1100);
         render(&mut app, "settings-narrow", 900, 600);
         crate::views::icons::prepare_for_recipe(&mut app, "app");
@@ -1623,7 +1624,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         app.view = crate::app::View::Promote;
         render(&mut app, "publish-local-remote", 1400, 900);
         // The bare remote has no GitHub address; point the view at one.
-        app.promote.repo = Some((root.clone(), Ok(ystudio_core::promote::Repo {
+        app.promote.repo = Some(((root.clone(), app.settings.repo_url.clone()), Ok(ystudio_core::promote::Repo {
             remote_url: origin.path().to_string_lossy().into_owned(), web_url: "https://github.com/o/r".into(), base: "main".into(),
         }), None));
         app.promote.selected.insert("app".into());

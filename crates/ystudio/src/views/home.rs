@@ -501,7 +501,7 @@ pub(crate) fn create_footer(app: &mut StudioApp, ui: &mut Ui) {
                 Ok(spec) => {
                     app.console_open = true;
                     app.start_job(spec, JobKind::Clone { dest });
-                    app.settings.repo_url = app.home.clone_url.trim().to_string();
+                    app.settings.set_working_repo(&app.home.clone_url);
                     app.save_settings();
                     // The PATH may have been refreshed to find git.
                     app.settings_ui.tools = None;

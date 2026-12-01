@@ -19,7 +19,14 @@ pub struct Settings {
     pub production_paths: Vec<PathBuf>,
     /// Full installs the user has confirmed are scratch, overriding the heuristic.
     pub trusted_dev_paths: Vec<PathBuf>,
+    /// The working repository: where pull requests are opened and listed,
+    /// what Clone and the sign-in checks use. Always one of `repositories`
+    /// (see `normalize_repositories`).
     pub repo_url: String,
+    /// Repositories the user has added; one of them is the working one.
+    /// Missing from older settings files, so it is filled from `repo_url`.
+    #[serde(default)]
+    pub repositories: Vec<RepoEntry>,
     pub agent_backend: AgentBackend,
     /// Optional model override passed to the agent CLI.
     pub agent_model: String,
@@ -121,6 +128,39 @@ impl Default for TenantSettings {
     }
 }
 
+/// A repository the Studio can work against.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct RepoEntry {
+    pub url: String,
+    /// Optional display name; `owner/repo` is shown when empty.
+    pub label: String,
+}
+
+impl RepoEntry {
+    pub fn new(url: &str) -> Self {
+        Self { url: url.trim().to_string(), label: String::new() }
+    }
+
+    /// The label, else `owner/repo`, else the URL.
+    pub fn display(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_string();
+        }
+        crate::promote::web_url(&self.url)
+            .and_then(|w| w.splitn(4, '/').nth(3).map(str::to_string))
+            .unwrap_or_else(|| self.url.clone())
+    }
+}
+
+/// The same repository however its URL is spelled (case, `.git`, ssh vs https).
+pub fn same_repo(a: &str, b: &str) -> bool {
+    match (crate::promote::web_url(a), crate::promote::web_url(b)) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(&y),
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
 /// One prompt sent from the agent chat.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -160,6 +200,7 @@ impl Default for Settings {
             production_paths: vec![PathBuf::from(crate::DEFAULT_PRODUCTION_PATH)],
             trusted_dev_paths: Vec::new(),
             repo_url: crate::DEFAULT_REPO_URL.to_string(),
+            repositories: vec![RepoEntry::new(crate::DEFAULT_REPO_URL)],
             agent_backend: AgentBackend::CopilotCli,
             agent_model: String::new(),
             powershell_path: None,
@@ -193,7 +234,39 @@ impl Settings {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
-        crate::read_text(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let mut s: Self = crate::read_text(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        s.normalize_repositories();
+        s
+    }
+
+    /// Keeps the working repository in the list (settings saved before the
+    /// list existed carry only `repo_url`) and drops blanks and duplicates.
+    pub fn normalize_repositories(&mut self) {
+        if self.repo_url.trim().is_empty() {
+            self.repo_url = self.repositories.first().map(|r| r.url.clone()).unwrap_or_else(|| crate::DEFAULT_REPO_URL.to_string());
+        }
+        self.repo_url = self.repo_url.trim().to_string();
+        let mut kept: Vec<RepoEntry> = Vec::new();
+        for r in std::mem::take(&mut self.repositories) {
+            if !r.url.trim().is_empty() && !kept.iter().any(|k| same_repo(&k.url, &r.url)) {
+                kept.push(RepoEntry { url: r.url.trim().to_string(), label: r.label });
+            }
+        }
+        if !kept.iter().any(|k| same_repo(&k.url, &self.repo_url)) {
+            kept.push(RepoEntry::new(&self.repo_url));
+        }
+        self.repositories = kept;
+    }
+
+    /// Makes `url` the working repository, adding it to the list if needed.
+    pub fn set_working_repo(&mut self, url: &str) {
+        self.repo_url = url.trim().to_string();
+        self.normalize_repositories();
+    }
+
+    /// The working repository's entry.
+    pub fn working_repo(&self) -> RepoEntry {
+        self.repositories.iter().find(|r| same_repo(&r.url, &self.repo_url)).cloned().unwrap_or_else(|| RepoEntry::new(&self.repo_url))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -248,6 +321,35 @@ mod tests {
         assert_eq!(s.repo_url, crate::DEFAULT_REPO_URL);
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
+    }
+
+    #[test]
+    fn repositories_migrate_from_repo_url_and_stay_consistent() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.json");
+        // Saved before the list existed: only repo_url.
+        std::fs::write(&path, r#"{"repo_url": "https://github.com/acme/Yardstick"}"#).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s.repositories, vec![RepoEntry::new("https://github.com/acme/Yardstick")]);
+        assert_eq!(s.working_repo().display(), "acme/Yardstick");
+        // Switching adds the repository and keeps the old one.
+        s.set_working_repo("git@github.com:other/fork.git ");
+        assert_eq!(s.repo_url, "git@github.com:other/fork.git");
+        assert_eq!(s.repositories.len(), 2);
+        // The same repository spelled differently is not added twice.
+        s.set_working_repo("https://github.com/ACME/Yardstick.git");
+        assert_eq!(s.repositories.len(), 2);
+        s.repositories.push(RepoEntry::new(""));
+        s.repositories.push(RepoEntry { url: "https://github.com/other/fork".into(), label: "dup".into() });
+        s.normalize_repositories();
+        assert_eq!(s.repositories.len(), 2);
+        s.repositories[1].label = "Their fork".into();
+        assert_eq!(s.repositories[1].display(), "Their fork");
+        // An emptied working URL falls back to the first entry.
+        s.repo_url.clear();
+        s.normalize_repositories();
+        assert_eq!(s.repo_url, "https://github.com/acme/Yardstick");
+        assert!(same_repo("ssh://git@github.com/a/b.git", "https://github.com/A/b"));
     }
 
     #[test]
