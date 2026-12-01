@@ -20,6 +20,7 @@ pub mod process;
 pub mod promote;
 pub mod recipe;
 pub mod results;
+pub mod review;
 pub mod settings;
 pub mod setup;
 pub mod tenant;
