@@ -200,7 +200,18 @@ impl Repo {
 
     /// Where a fetched `branch` of this repository is kept in the local clone.
     pub fn tracking_ref(&self, branch: &str) -> String {
-        format!("refs/ystudio/{}/heads/{branch}", repo_slug(self))
+        format!("refs/ystudio/{}/heads/{branch}", self.ref_slug())
+    }
+
+    /// `owner/repo`, with anything git refuses in a ref name (a local path
+    /// remote, say) replaced by `-`.
+    pub fn ref_slug(&self) -> String {
+        repo_slug(self)
+            .split('/')
+            .map(|part| part.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect::<String>())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 
@@ -214,7 +225,7 @@ fn default_branch(ls_remote: &str) -> Option<String> {
 }
 
 /// Fetches `branch` of `repo` into its [`Repo::tracking_ref`] and returns that ref.
-fn fetch_branch(git_exe: &Path, root: &Path, repo: &Repo, branch: &str, log: &mut dyn FnMut(&str)) -> Result<String> {
+pub(crate) fn fetch_branch(git_exe: &Path, root: &Path, repo: &Repo, branch: &str, log: &mut dyn FnMut(&str)) -> Result<String> {
     if repo.remote_url.trim().is_empty() {
         bail!("No repository URL to fetch from.");
     }
@@ -287,13 +298,13 @@ struct OpenPullRequest {
     url: String,
 }
 
-fn git(git: &Path, cwd: &Path, args: &[&str]) -> ProcessSpec {
+pub(crate) fn git(git: &Path, cwd: &Path, args: &[&str]) -> ProcessSpec {
     // Never block on a credential prompt nobody can see.
     ProcessSpec::new("git", git, cwd).args(args.iter().copied()).env("GIT_TERMINAL_PROMPT", "0")
 }
 
 /// Runs git, logging the command; fails with git's own message.
-fn run(git_exe: &Path, cwd: &Path, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<String> {
+pub(crate) fn run(git_exe: &Path, cwd: &Path, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<String> {
     // One log row per command, even for a multi-line commit message.
     log(&format!("> git {}", one_line(&args.join(" "))));
     let out = run_output(&git(git_exe, cwd, args))?;
@@ -313,7 +324,7 @@ fn stderr_lines(stderr: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The most telling line: the last one on stderr (git reports errors there), else on stdout.
-fn last_line(out: &Output) -> String {
+pub(crate) fn last_line(out: &Output) -> String {
     out.stderr.lines().rev().chain(out.stdout.lines().rev()).map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output").to_string()
 }
 
@@ -391,12 +402,13 @@ pub fn plan(ws: &Workspace, id: &str) -> Result<Plan> {
     Ok(Plan { id: id.to_string(), source, dest, branch: format!("{BRANCH_PREFIX}{id}"), icon, icon_note })
 }
 
-/// Removes the temporary worktree and its local branch, however the promotion ends.
-struct Worktree<'a> {
-    git: &'a Path,
-    repo: &'a Path,
-    dir: PathBuf,
-    branch: String,
+/// Removes the temporary worktree and its local branch (none when `branch`
+/// is empty: a detached worktree), however the work ends.
+pub(crate) struct Worktree<'a> {
+    pub(crate) git: &'a Path,
+    pub(crate) repo: &'a Path,
+    pub(crate) dir: PathBuf,
+    pub(crate) branch: String,
 }
 
 impl Drop for Worktree<'_> {
@@ -405,16 +417,18 @@ impl Drop for Worktree<'_> {
         let _ = run_output(&git(self.git, self.repo, &["worktree", "remove", "--force", &dir]));
         let _ = std::fs::remove_dir_all(&self.dir);
         let _ = run_output(&git(self.git, self.repo, &["worktree", "prune"]));
-        let _ = run_output(&git(self.git, self.repo, &["branch", "-D", &self.branch]));
+        if !self.branch.is_empty() {
+            let _ = run_output(&git(self.git, self.repo, &["branch", "-D", &self.branch]));
+        }
     }
 }
 
-fn repo_slug(repo: &Repo) -> &str {
+pub(crate) fn repo_slug(repo: &Repo) -> &str {
     let slug = repo.web_url.trim_start_matches("https://");
     slug.strip_prefix("github.com/").unwrap_or(slug)
 }
 
-fn gh_output(repo_root: &Path, gh: &Path, args: &[&str]) -> Result<Output> {
+pub(crate) fn gh_output(repo_root: &Path, gh: &Path, args: &[&str]) -> Result<Output> {
     let spec = crate::prereqs::with_user_env(
         ProcessSpec::new("gh", gh, repo_root)
             .args(args.iter().copied())
@@ -484,7 +498,7 @@ pub fn close_pull_request(root: &Path, repo: &Repo, gh_exe: &Path, number: u64) 
 }
 
 /// gh's report of an HTTP 5xx from GitHub (`HTTP 502: 502 Bad Gateway (…)`).
-fn is_server_error(line: &str) -> bool {
+pub(crate) fn is_server_error(line: &str) -> bool {
     line.contains("HTTP 5") || ["Bad Gateway", "Service Unavailable", "Gateway Timeout"].iter().any(|s| line.contains(s))
 }
 
@@ -523,20 +537,7 @@ fn parse_pull_requests(json: &str) -> Result<Vec<PullRequestStatus>> {
             });
         }
         activity.sort_by(|a, b| b.at.cmp(&a.at));
-        let checks = array_field(row, "statusCheckRollup")
-            .iter()
-            .map(|check| {
-                let typename = text_field(check, "__typename");
-                let (name, state, url) = if typename == "StatusContext" {
-                    (text_field(check, "context"), text_field(check, "state"), text_field(check, "targetUrl"))
-                } else {
-                    let conclusion = text_field(check, "conclusion");
-                    let status = text_field(check, "status");
-                    (text_field(check, "name"), if conclusion.is_empty() { status } else { conclusion }, text_field(check, "detailsUrl"))
-                };
-                PullCheck { name, workflow: text_field(check, "workflowName"), state, url }
-            })
-            .collect();
+        let checks = parse_checks(row);
         let pr = PullRequestStatus {
             number: row.get("number").and_then(Value::as_u64).unwrap_or_default(),
             recipe_id: String::new(),
@@ -555,6 +556,24 @@ fn parse_pull_requests(json: &str) -> Result<Vec<PullRequestStatus>> {
         prs.extend(recipe_ids.into_iter().map(|recipe_id| PullRequestStatus { recipe_id, ..pr.clone() }));
     }
     Ok(prs)
+}
+
+/// A pull request's `statusCheckRollup`: check runs and commit statuses alike.
+pub(crate) fn parse_checks(row: &Value) -> Vec<PullCheck> {
+    array_field(row, "statusCheckRollup")
+        .iter()
+        .map(|check| {
+            let typename = text_field(check, "__typename");
+            let (name, state, url) = if typename == "StatusContext" {
+                (text_field(check, "context"), text_field(check, "state"), text_field(check, "targetUrl"))
+            } else {
+                let conclusion = text_field(check, "conclusion");
+                let status = text_field(check, "status");
+                (text_field(check, "name"), if conclusion.is_empty() { status } else { conclusion }, text_field(check, "detailsUrl"))
+            };
+            PullCheck { name, workflow: text_field(check, "workflowName"), state, url }
+        })
+        .collect()
 }
 
 /// The recipe ids in a combined pull request's `<!-- studio-recipes: a, b -->` line.
@@ -714,15 +733,15 @@ fn retire_merged_recipe(ws: &Workspace, repo: &Repo, git_exe: &Path, pr: &PullRe
     }
 }
 
-fn text_field(value: &Value, field: &str) -> String {
+pub(crate) fn text_field(value: &Value, field: &str) -> String {
     value.get(field).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-fn nested_text(value: &Value, object: &str, field: &str) -> String {
+pub(crate) fn nested_text(value: &Value, object: &str, field: &str) -> String {
     value.get(object).map(|v| text_field(v, field)).unwrap_or_default()
 }
 
-fn array_field<'a>(value: &'a Value, field: &str) -> &'a [Value] {
+pub(crate) fn array_field<'a>(value: &'a Value, field: &str) -> &'a [Value] {
     value.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
@@ -768,29 +787,9 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
     let mut added = Vec::new();
     let mut lines = Vec::new();
     for (plan, evidence) in plans {
-        let dest = dir.join(&plan.dest);
-        added.push(!dest.exists());
-        std::fs::create_dir_all(dest.parent().unwrap_or(&dir)).with_context(|| format!("creating the folder for {}", plan.dest.display()))?;
-        std::fs::copy(&plan.source, &dest).with_context(|| format!("copying {} into the branch", plan.source.display()))?;
+        added.push(!dir.join(&plan.dest).exists());
         let dest_s = plan.dest.to_string_lossy().replace('\\', "/");
-        run(&git_exe, &dir, &["add", "--", &dest_s], log)?;
-        // Hash what git commits: a clean filter (Yardstick's cleanSecrets) may
-        // rewrite the recipe, and the check hashes the committed version.
-        let blob = run_bytes(&git(&git_exe, &dir, &["cat-file", "blob", &format!(":{dest_s}")]))?;
-        let mut evidence = evidence.clone();
-        evidence.recipe_path = dest_s.clone();
-        evidence.recipe_sha256 = hash_bytes(&blob);
-        if evidence.tested_sha256.as_ref().is_some_and(|t| *t != evidence.recipe_sha256) {
-            log(&format!("{}: git's clean filter rewrote the recipe as it was committed; the evidence records the committed version.", plan.id));
-        }
-        let evidence_rel = format!("{EVIDENCE_DIR}/{}.json", plan.id);
-        let evidence_path = dir.join(&evidence_rel);
-        std::fs::create_dir_all(evidence_path.parent().unwrap_or(&dir)).with_context(|| format!("creating {EVIDENCE_DIR}"))?;
-        std::fs::write(&evidence_path, serde_json::to_string_pretty(&evidence)? + "\n").with_context(|| format!("writing {evidence_rel}"))?;
-        run(&git_exe, &dir, &["add", "--", &evidence_rel], log)?;
-        if !evidence.validated {
-            log(&format!("{}: not validated, so Yardstick's Recipe evidence check will fail until it is tested or the pull request is labelled evidence-waived.", plan.id));
-        }
+        let (evidence_rel, evidence) = stage_with_evidence(&git_exe, &dir, &plan.source, &dest_s, &plan.id, evidence, log)?;
         lines.push((plan.id.clone(), evidence_rel, evidence.summary()));
     }
     if run_output(&git(&git_exe, &dir, &["diff", "--cached", "--quiet"]))?.success {
@@ -871,6 +870,42 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
     }
     log(&format!("gh could not open the pull request ({}); use GitHub's compare page instead.", last_line(&out)));
     Ok(Outcome::Compare { url: compare })
+}
+
+/// Copies `source` to `dest` (a `/` path) in worktree `dir`, stages it, and
+/// stages `Tests/RecipeEvidence/<id>.json` hashed from the staged blob.
+/// Returns the evidence path and the evidence as written.
+pub(crate) fn stage_with_evidence(
+    git_exe: &Path,
+    dir: &Path,
+    source: &Path,
+    dest: &str,
+    id: &str,
+    evidence: &Evidence,
+    log: &mut dyn FnMut(&str),
+) -> Result<(String, Evidence)> {
+    let target = dir.join(dest);
+    std::fs::create_dir_all(target.parent().unwrap_or(dir)).with_context(|| format!("creating the folder for {dest}"))?;
+    std::fs::copy(source, &target).with_context(|| format!("copying {} into the branch", source.display()))?;
+    run(git_exe, dir, &["add", "--", dest], log)?;
+    // Hash what git commits: a clean filter (Yardstick's cleanSecrets) may
+    // rewrite the recipe, and the check hashes the committed version.
+    let blob = run_bytes(&git(git_exe, dir, &["cat-file", "blob", &format!(":{dest}")]))?;
+    let mut evidence = evidence.clone();
+    evidence.recipe_path = dest.to_string();
+    evidence.recipe_sha256 = hash_bytes(&blob);
+    if evidence.tested_sha256.as_ref().is_some_and(|t| *t != evidence.recipe_sha256) {
+        log(&format!("{id}: git's clean filter rewrote the recipe as it was committed; the evidence records the committed version."));
+    }
+    let evidence_rel = format!("{EVIDENCE_DIR}/{id}.json");
+    let evidence_path = dir.join(&evidence_rel);
+    std::fs::create_dir_all(evidence_path.parent().unwrap_or(dir)).with_context(|| format!("creating {EVIDENCE_DIR}"))?;
+    std::fs::write(&evidence_path, serde_json::to_string_pretty(&evidence)? + "\n").with_context(|| format!("writing {evidence_rel}"))?;
+    run(git_exe, dir, &["add", "--", &evidence_rel], log)?;
+    if !evidence.validated {
+        log(&format!("{id}: not validated, so Yardstick's Recipe evidence check will fail until it is tested or the pull request is labelled evidence-waived."));
+    }
+    Ok((evidence_rel, evidence))
 }
 
 fn copy_icon(plan: &Plan, log: &mut dyn FnMut(&str)) {
