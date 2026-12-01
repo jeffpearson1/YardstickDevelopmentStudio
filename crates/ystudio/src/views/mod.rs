@@ -7,6 +7,7 @@ pub mod docs;
 pub mod editor;
 pub mod home;
 pub mod icons;
+pub mod others;
 pub mod plugin_page;
 pub mod plugins;
 pub mod promote;
