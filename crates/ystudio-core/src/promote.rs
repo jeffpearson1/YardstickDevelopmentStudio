@@ -159,24 +159,30 @@ pub enum Outcome {
     PullRequest { url: String, existing: bool },
     /// The branch is pushed; GitHub's compare page creates the pull request.
     Compare { url: String },
+    /// The branch is pushed to a repository that is not on GitHub; its pull
+    /// or merge request is opened on that host. `url` is the repository's web
+    /// page when it has one, else empty.
+    Pushed { branch: String, url: String },
 }
 
 impl Outcome {
     pub fn url(&self) -> &str {
         match self {
-            Outcome::PullRequest { url, .. } | Outcome::Compare { url } => url,
+            Outcome::PullRequest { url, .. } | Outcome::Compare { url } | Outcome::Pushed { url, .. } => url,
         }
     }
 }
 
 /// The repository pull requests go to: the working repository from settings
-/// ([`Repo::from_url`]), or the clone's `origin` ([`repo`]). Everything is
-/// fetched from and pushed to `remote_url` directly, so the user's clone gets
-/// no new remotes; fetched branches land under `refs/ystudio/`.
+/// ([`Repo::from_url`]), or the clone's `origin` ([`repo`]). Any git remote
+/// works (a URL, an ssh address or a folder); pull requests are opened and
+/// listed only on GitHub, through `gh`. Everything is fetched from and pushed
+/// to `remote_url` directly, so the user's clone gets no new remotes; fetched
+/// branches land under `refs/ystudio/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     pub remote_url: String,
-    /// `https://github.com/owner/repo`.
+    /// `https://host/owner/repo`, or empty when the remote has no such page.
     pub web_url: String,
     /// The upstream default branch, e.g. `main`.
     pub base: String,
@@ -184,11 +190,13 @@ pub struct Repo {
 
 impl Repo {
     /// Resolves `url`'s default branch with `git ls-remote --symref` (run in
-    /// `cwd`), falling back to `main`. Fails when the URL is not GitHub-style
-    /// or git cannot reach it.
+    /// `cwd`), falling back to `main`. Fails when git cannot reach it.
     pub fn from_url(url: &str, cwd: &Path) -> Result<Repo> {
         let url = url.trim();
-        let web_url = web_url(url).ok_or_else(|| anyhow!("'{url}' is not a GitHub-style repository URL."))?;
+        if url.is_empty() {
+            bail!("No repository is set.");
+        }
+        let web_url = web_url(url).unwrap_or_default();
         let git_exe = crate::git::git_exe()?;
         let out = run_output(&git(&git_exe, cwd, &["ls-remote", "--symref", url, "HEAD"]))?;
         if !out.success {
@@ -196,6 +204,18 @@ impl Repo {
         }
         let base = default_branch(&out.stdout).unwrap_or_else(|| "main".to_string());
         Ok(Repo { remote_url: url.to_string(), web_url, base })
+    }
+
+    /// Whether pull requests can be opened and listed with `gh`: the
+    /// repository is on github.com or a GitHub Enterprise host.
+    pub fn is_github(&self) -> bool {
+        let host = self.web_url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or_default().to_ascii_lowercase();
+        host == "github.com" || host.split('.').any(|part| part == "github" || part.starts_with("github-") || part.starts_with("ghe"))
+    }
+
+    /// The web page if there is one, else the remote as configured.
+    pub fn display(&self) -> &str {
+        if self.web_url.is_empty() { &self.remote_url } else { &self.web_url }
     }
 
     /// Where a fetched `branch` of this repository is kept in the local clone.
@@ -206,8 +226,14 @@ impl Repo {
     /// `owner/repo`, with anything git refuses in a ref name (a local path
     /// remote, say) replaced by `-`.
     pub fn ref_slug(&self) -> String {
-        repo_slug(self)
-            .split('/')
+        let slug = if self.web_url.is_empty() {
+            let url = self.remote_url.trim().trim_end_matches(['/', '\\']);
+            let url = url.strip_suffix(".git").unwrap_or(url);
+            url.split_once("://").map_or(url, |(_, rest)| rest).replace(['\\', ':'], "/")
+        } else {
+            repo_slug(self).to_string()
+        };
+        slug.split('/')
             .map(|part| part.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect::<String>())
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -238,7 +264,7 @@ pub(crate) fn fetch_branch(git_exe: &Path, root: &Path, repo: &Repo, branch: &st
 fn remote_branch_sha(git_exe: &Path, root: &Path, repo: &Repo, branch: &str) -> Result<Option<String>> {
     let out = run_output(&git(git_exe, root, &["ls-remote", &repo.remote_url, &format!("refs/heads/{branch}")]))?;
     if !out.success {
-        bail!("Could not read {branch} on {}: {}", repo.web_url, last_line(&out));
+        bail!("Could not read {branch} on {}: {}", repo.display(), last_line(&out));
     }
     Ok(out.stdout.split_whitespace().next().map(str::to_string))
 }
@@ -332,7 +358,7 @@ pub fn repo(ws: &Workspace) -> Result<Repo> {
     let git_exe = crate::git::git_exe()?;
     let get = |args: &[&str]| run_output(&git(&git_exe, &ws.root, args)).map(|o| o.success.then(|| o.stdout.trim().to_string()));
     let remote_url = get(&["remote", "get-url", "origin"])?.ok_or_else(|| anyhow!("This clone has no 'origin' remote."))?;
-    let web_url = web_url(&remote_url).ok_or_else(|| anyhow!("'{remote_url}' is not a GitHub-style remote."))?;
+    let web_url = web_url(&remote_url).unwrap_or_default();
     // origin/HEAD names the default branch; clones made by git have it.
     let base = get(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])?
         .and_then(|r| r.strip_prefix("origin/").map(str::to_string))
@@ -660,7 +686,7 @@ pub fn retire_merged_recipes(ws: &Workspace, repo: &Repo, prs: &[PullRequestStat
                 recipe_id: pr.recipe_id.clone(),
                 retired: false,
                 archive: None,
-                message: format!("Could not refresh {} on {} before cleanup: {error:#}", repo.base, repo.web_url),
+                message: format!("Could not refresh {} on {} before cleanup: {error:#}", repo.base, repo.display()),
             })
             .collect();
     }
@@ -674,7 +700,7 @@ pub fn retire_merged_recipes(ws: &Workspace, repo: &Repo, prs: &[PullRequestStat
                 recipe_id: pr.recipe_id.clone(),
                 retired: false,
                 archive: None,
-                message: format!("Could not refresh {} on {} before cleanup: {detail}", repo.base, repo.web_url),
+                message: format!("Could not refresh {} on {} before cleanup: {detail}", repo.base, repo.display()),
             })
             .collect();
     }
@@ -766,6 +792,9 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
     }
     let git_exe = crate::git::git_exe()?;
     let root = &ws.root;
+    // gh only speaks to GitHub; elsewhere the branch is pushed and the user
+    // opens the pull or merge request on their host.
+    let gh = gh.filter(|_| repo.is_github());
     let existing = match gh {
         Some(exe) => find_open_pull_request(root, repo, exe, branch)?,
         None => None,
@@ -838,6 +867,10 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
     }
     let plan_branch = branch;
 
+    if !repo.is_github() {
+        log(&format!("Pushed {plan_branch} to {}. Open a pull or merge request for it there.", repo.display()));
+        return Ok(Outcome::Pushed { branch: plan_branch.to_string(), url: repo.web_url.clone() });
+    }
     let compare = format!("{}/compare/{}...{}?expand=1", repo.web_url, repo.base, plan_branch);
     let Some(gh) = gh else {
         log("gh is not installed; the pull request is created from GitHub's compare page.");
@@ -1003,7 +1036,17 @@ mod tests {
         assert_eq!(default_branch("0123abcd\tHEAD\n"), None);
         let repo = Repo { remote_url: "git@github.com:o/r.git".into(), web_url: "https://github.com/o/r".into(), base: "main".into() };
         assert_eq!(repo.tracking_ref("studio/x"), "refs/ystudio/o/r/heads/studio/x");
-        assert!(Repo::from_url("not a url", Path::new(".")).is_err());
+        assert!(Repo::from_url("  ", Path::new(".")).is_err());
+        assert!(repo.is_github());
+        let ghe = Repo { web_url: "https://github.example.com/o/r".into(), ..repo.clone() };
+        assert!(ghe.is_github());
+        let lab = Repo { remote_url: "git@gitlab.com:g/sub/r.git".into(), web_url: String::new(), base: "main".into() };
+        assert!(!lab.is_github());
+        assert_eq!(lab.display(), "git@gitlab.com:g/sub/r.git");
+        assert_eq!(lab.tracking_ref("main"), "refs/ystudio/git-gitlab-com/g/sub/r/heads/main");
+        let folder = Repo { remote_url: r"C:\repos\bare.git".into(), web_url: String::new(), base: "main".into() };
+        assert_eq!(folder.tracking_ref("main"), "refs/ystudio/C/repos/bare/heads/main");
+        assert!(!Repo { web_url: "https://gitlab.com/g/r".into(), ..lab }.is_github());
     }
 
     #[test]
@@ -1206,5 +1249,14 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert!(!kept[0].retired && kept[0].message.contains("changed since it was published"));
         assert!(dev_recipe.exists());
+
+        // Any git remote works: a plain folder has no web page and no gh, so
+        // the branch is pushed (gh, even if found, is never asked).
+        let plain = Repo { remote_url: origin.path().to_string_lossy().into_owned(), web_url: String::new(), base: "main".into() };
+        assert!(!plain.is_github());
+        let p = plan(&ws, "brave").unwrap();
+        let outcome = open_pull_request(&ws, &p, &plain, Some(Path::new("no-such-gh.exe")), &evidence, &mut |_| {}).unwrap();
+        assert_eq!(outcome, Outcome::Pushed { branch: "studio/brave".into(), url: String::new() });
+        assert!(g(origin.path(), &["show", "studio/brave:Recipes/brave.yaml"]).contains("version: 3"));
     }
 }

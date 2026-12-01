@@ -190,7 +190,11 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Repository");
                     repo_picker(app, ui);
-                    ui.hyperlink_to(RichText::new(&r.web_url).monospace(), &r.web_url);
+                    if r.web_url.is_empty() {
+                        ui.label(RichText::new(&r.remote_url).monospace());
+                    } else {
+                        ui.hyperlink_to(RichText::new(&r.web_url).monospace(), &r.web_url);
+                    }
                     ui.label(RichText::new(format!("→ {}", r.base)).monospace());
                 });
                 if let Some(o) = &app.promote.other_origin {
@@ -201,6 +205,9 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     );
                 }
                 match gh {
+                    _ if !r.is_github() => ui.label(
+                        RichText::new("Not a GitHub repository: the Studio pushes each branch, and you open its pull or merge request on your git host.").small().weak(),
+                    ),
                     Some(_) => ui.label(RichText::new("gh is installed: pull requests are opened for you.").small().weak()),
                     None => ui.label(RichText::new("gh is not installed: the Studio pushes each branch and offers GitHub's page to open the pull request.").small().weak()),
                 };
@@ -335,6 +342,11 @@ fn refresh_pull_requests(app: &mut StudioApp) {
         app.promote.pull_requests_loaded = true;
         return;
     };
+    if !repo.is_github() {
+        app.promote.pull_requests_loaded = true;
+        app.promote.pull_requests_error = Some("Pull requests are listed here for GitHub repositories only; check this repository's on its own host.".into());
+        return;
+    }
     let Some(gh) = gh else {
         app.promote.pull_requests_loaded = true;
         app.promote.pull_requests_error = Some("Install and sign in to GitHub CLI to monitor pull requests here.".into());
@@ -606,7 +618,7 @@ pub(crate) fn poll(app: &mut StudioApp) {
             Ok(outcome) => {
                 done.push(id.clone());
                 // Recipes that share a pull request share one prompt.
-                match app.promote.prompts.iter_mut().find(|(_, o)| o.url() == outcome.url()) {
+                match app.promote.prompts.iter_mut().find(|(_, o)| *o == outcome || (!outcome.url().is_empty() && o.url() == outcome.url())) {
                     Some((names, _)) => *names = format!("{names}, {id}"),
                     None => app.promote.prompts.push((id, outcome)),
                 }
@@ -744,12 +756,28 @@ fn browser_prompt(app: &mut StudioApp, ctx: &egui::Context) {
                 format!("The branch for {id} is on GitHub. Open GitHub's page to create the pull request?"),
                 "Open GitHub's page",
             ),
+            Outcome::Pushed { branch, .. } => (
+                "Branch pushed",
+                format!("{branch} with {id} is pushed. Open its pull or merge request on your git host."),
+                "Open the repository page",
+            ),
         };
         ui.label(RichText::new(format!("\u{E898}  {title}")).heading());
         ui.label(text);
-        ui.label(RichText::new(outcome.url()).monospace().small());
+        if !outcome.url().is_empty() {
+            ui.label(RichText::new(outcome.url()).monospace().small());
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            if outcome.url().is_empty() {
+                if let Outcome::Pushed { branch, .. } = &outcome
+                    && ui.button("Copy branch name").clicked()
+                {
+                    ui.ctx().copy_text(branch.clone());
+                }
+                close = theme::primary(ui, true, "OK").clicked();
+                return;
+            }
             open = theme::primary(ui, true, button).clicked();
             if ui.button("Copy link").clicked() {
                 ui.ctx().copy_text(outcome.url().to_string());
@@ -784,7 +812,7 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.set_max_width(560.0);
         ui.label(RichText::new("\u{E898}  Open pull requests").heading());
         ui.label(format!(
-            "The Studio cuts branches from {base}, commits each recipe to its shipped path with its evidence, pushes them and opens pull requests. Your checkout is not changed."
+            "The Studio cuts branches from {base}, commits each recipe to its shipped path with its evidence, pushes them and, on GitHub, opens pull requests. Your checkout is not changed."
         ));
         ui.horizontal(|ui| {
             ui.label("New recipes per pull request, up to");
