@@ -185,7 +185,7 @@ fn repositories_card(app: &mut StudioApp, ui: &mut Ui) {
     theme::card(ui, |ui| {
         theme::section_heading(ui, "Repositories");
         ui.label(
-            RichText::new("Pull requests are opened and listed in the working repository. Clone and the GitHub sign-in checks use it too.")
+            RichText::new("Recipes are published to the working repository, and Clone and the sign-in checks use it too. Any git remote works; on GitHub the Studio also opens and lists the pull requests.")
                 .small()
                 .weak(),
         );
@@ -222,13 +222,11 @@ fn repositories_card(app: &mut StudioApp, ui: &mut Ui) {
         }
         ui.horizontal(|ui| {
             let st = &mut app.settings_ui;
-            let field = ui.add(egui::TextEdit::singleline(&mut st.new_repo).hint_text("https://github.com/owner/repo").desired_width(320.0));
+            let field = ui.add(egui::TextEdit::singleline(&mut st.new_repo).hint_text("Any git remote: a URL, git@host:path or a folder").desired_width(320.0));
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.add_enabled(!st.new_repo.trim().is_empty(), egui::Button::new("\u{E710}  Add")).clicked() || enter) && !st.new_repo.trim().is_empty() {
                 let url = st.new_repo.trim().to_string();
-                if ystudio_core::promote::web_url(&url).is_none() {
-                    st.new_repo_error = Some(format!("'{url}' is not a GitHub-style repository URL (https://host/owner/repo or git@host:owner/repo)."));
-                } else if app.settings.repositories.iter().any(|r| ystudio_core::settings::same_repo(&r.url, &url)) {
+                if app.settings.repositories.iter().any(|r| ystudio_core::settings::same_repo(&r.url, &url)) {
                     st.new_repo_error = Some("That repository is already in the list.".into());
                 } else {
                     app.settings.repositories.push(ystudio_core::settings::RepoEntry::new(&url));

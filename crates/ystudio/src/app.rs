@@ -454,7 +454,7 @@ impl StudioApp {
         ystudio_core::intake::Batch::override_root(std::env::temp_dir().join(format!("ystudio-test-batches-{}", std::process::id())));
         ystudio_core::chat::Store::override_root(std::env::temp_dir().join(format!("ystudio-test-chats-{}", std::process::id())));
         ystudio_core::tenant::override_work_dir(std::env::temp_dir().join(format!("ystudio-test-tenant-{}", std::process::id())));
-        // A working repository that fails before any network call.
+        // A working repository git rejects at once (no such transport), so no network call.
         let mut settings = Settings::default();
         settings.set_working_repo("test://no-network");
         let mut app = Self {

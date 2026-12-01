@@ -52,6 +52,8 @@ pub struct PromoteState {
     removal: Option<Removal>,
     /// Pull requests being closed on GitHub: the result says what happened.
     close_rx: Option<Receiver<Result<String, String>>>,
+    /// Recipe pull requests from other people.
+    pub(crate) others: super::others::OthersState,
 }
 
 enum Removal {
@@ -95,6 +97,7 @@ pub(crate) fn repo(app: &mut StudioApp) -> Option<(Result<Repo, String>, Option<
         app.promote.pull_requests_error = None;
         app.promote.pull_requests_loaded = false;
         app.promote.pull_requests_rx = None;
+        app.promote.others = Default::default();
         let url = key.1.clone();
         let origin = promote::repo(ws);
         app.promote.other_origin =
@@ -187,7 +190,11 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Repository");
                     repo_picker(app, ui);
-                    ui.hyperlink_to(RichText::new(&r.web_url).monospace(), &r.web_url);
+                    if r.web_url.is_empty() {
+                        ui.label(RichText::new(&r.remote_url).monospace());
+                    } else {
+                        ui.hyperlink_to(RichText::new(&r.web_url).monospace(), &r.web_url);
+                    }
                     ui.label(RichText::new(format!("→ {}", r.base)).monospace());
                 });
                 if let Some(o) = &app.promote.other_origin {
@@ -198,6 +205,9 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     );
                 }
                 match gh {
+                    _ if !r.is_github() => ui.label(
+                        RichText::new("Not a GitHub repository: the Studio pushes each branch, and you open its pull or merge request on your git host.").small().weak(),
+                    ),
                     Some(_) => ui.label(RichText::new("gh is installed: pull requests are opened for you.").small().weak()),
                     None => ui.label(RichText::new("gh is not installed: the Studio pushes each branch and offers GitHub's page to open the pull request.").small().weak()),
                 };
@@ -257,6 +267,10 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                     if !super::recipe_status_badge(app, ui, id) {
                         theme::badge(ui, "never tested", theme::grey());
                     }
+                    if let Some(w) = super::others::work_for(app, id) {
+                        theme::badge(ui, format!("PR #{}", w.number), theme::blue())
+                            .on_hover_text(format!("From {} by @{}. Publishing pushes to their branch {}.", w.url, w.author, w.head_branch));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(app.writable() && !app.promote.running(), egui::Button::new(RichText::new(theme::icon::DELETE).family(theme::icon_family())).frame_when_inactive(false))
                             .on_hover_text(format!("Delete {id}…"))
@@ -306,6 +320,8 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
     }
     ui.add_space(10.0);
     pull_request_monitor(app, ui);
+    ui.add_space(10.0);
+    super::others::section(app, ui);
     ui.add_space(4.0);
     // The console already shows this job; a second copy only takes space.
     let in_console = app.console_open && app.console_job.is_some() && app.console_job == app.promote.job;
@@ -326,6 +342,11 @@ fn refresh_pull_requests(app: &mut StudioApp) {
         app.promote.pull_requests_loaded = true;
         return;
     };
+    if !repo.is_github() {
+        app.promote.pull_requests_loaded = true;
+        app.promote.pull_requests_error = Some("Pull requests are listed here for GitHub repositories only; check this repository's on its own host.".into());
+        return;
+    }
     let Some(gh) = gh else {
         app.promote.pull_requests_loaded = true;
         app.promote.pull_requests_error = Some("Install and sign in to GitHub CLI to monitor pull requests here.".into());
@@ -375,6 +396,7 @@ fn pull_request_monitor(app: &mut StudioApp, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add_enabled(app.promote.pull_requests_rx.is_none(), egui::Button::new("\u{E72C}  Refresh")).clicked() {
                 refresh_pull_requests(app);
+                super::others::refresh(app);
             }
         });
     });
@@ -481,15 +503,15 @@ fn check_summary(pr: &PullRequestStatus) -> String {
     if failed > 0 { format!("{failed} failed") } else if running > 0 { format!("{running} running") } else { format!("{} passed", pr.checks.len()) }
 }
 
-fn is_failed(state: &str) -> bool {
+pub(super) fn is_failed(state: &str) -> bool {
     matches!(state.to_ascii_uppercase().as_str(), "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED")
 }
 
-fn is_running(state: &str) -> bool {
+pub(super) fn is_running(state: &str) -> bool {
     matches!(state.to_ascii_uppercase().as_str(), "" | "EXPECTED" | "PENDING" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED")
 }
 
-fn state_color(state: &str) -> egui::Color32 {
+pub(super) fn state_color(state: &str) -> egui::Color32 {
     let state = state.to_ascii_uppercase();
     if is_failed(&state) || matches!(state.as_str(), "DIRTY" | "CHANGES_REQUESTED") {
         theme::red()
@@ -500,7 +522,7 @@ fn state_color(state: &str) -> egui::Color32 {
     }
 }
 
-fn readable_state(state: &str) -> String {
+pub(super) fn readable_state(state: &str) -> String {
     let words = state.replace('_', " ").to_ascii_lowercase();
     let mut chars = words.chars();
     chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
@@ -528,8 +550,14 @@ fn groups(app: &StudioApp, ids: &[String]) -> Vec<promote::Group> {
 pub(crate) fn start(app: &mut StudioApp, ids: &[String]) {
     let Some(ws) = app.ws.clone() else { return };
     let Some((Ok(repo), gh)) = repo(app) else { return };
+    // Recipes brought in from someone else's pull request go back to it.
+    let (theirs, ours): (Vec<String>, Vec<String>) = ids.iter().cloned().partition(|id| super::others::work_for(app, id).is_some());
+    let pushes: Vec<(String, Evidence, String)> = theirs
+        .iter()
+        .filter_map(|id| super::others::work_for(app, id).map(|w| (id.clone(), evidence(app, id, true), w.url)))
+        .collect();
     let mut work = Vec::new();
-    for group in groups(app, ids) {
+    for group in groups(app, &ours) {
         let mut plans = Vec::new();
         for id in &group.ids {
             match promote::plan(&ws, id) {
@@ -541,7 +569,7 @@ pub(crate) fn start(app: &mut StudioApp, ids: &[String]) {
             work.push((group.branch, plans));
         }
     }
-    if work.is_empty() {
+    if work.is_empty() && pushes.is_empty() {
         return;
     }
     let label = format!("Pull requests · {}", ids.join(", "));
@@ -550,6 +578,15 @@ pub(crate) fn start(app: &mut StudioApp, ids: &[String]) {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut results = Vec::new();
+        for (id, evidence, url) in pushes {
+            feed.line(Stream::Studio, format!("--- {id} → its pull request"));
+            let result = ystudio_core::review::push(&ws, &id, &evidence, &mut |l| feed.line(Stream::Stdout, l.to_string()));
+            match &result {
+                Ok(_) => feed.line(Stream::Studio, format!("{id}: {url}")),
+                Err(e) => feed.line(Stream::Stderr, format!("{id}: {e:#}")),
+            }
+            results.push((id, result.map(|_| Outcome::PullRequest { url, existing: true }).map_err(|e| format!("{e:#}"))));
+        }
         for (branch, plans) in work {
             let names = plans.iter().map(|(p, _)| p.id.as_str()).collect::<Vec<_>>().join(", ");
             feed.line(Stream::Studio, format!("--- {names} → {branch}"));
@@ -574,13 +611,14 @@ pub(crate) fn start(app: &mut StudioApp, ids: &[String]) {
 pub(crate) fn poll(app: &mut StudioApp) {
     let Some(results) = app.promote.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
     app.promote.rx = None;
+    super::others::forget_ledger(app);
     let (mut done, mut failed) = (Vec::new(), Vec::new());
     for (id, result) in results {
         match result {
             Ok(outcome) => {
                 done.push(id.clone());
                 // Recipes that share a pull request share one prompt.
-                match app.promote.prompts.iter_mut().find(|(_, o)| o.url() == outcome.url()) {
+                match app.promote.prompts.iter_mut().find(|(_, o)| *o == outcome || (!outcome.url().is_empty() && o.url() == outcome.url())) {
                     Some((names, _)) => *names = format!("{names}, {id}"),
                     None => app.promote.prompts.push((id, outcome)),
                 }
@@ -598,6 +636,8 @@ pub(crate) fn poll(app: &mut StudioApp) {
 /// The confirmation before pushing, and the browser prompts after.
 pub fn modals(app: &mut StudioApp, ctx: &egui::Context) {
     poll(app);
+    super::others::poll(app);
+    super::others::modal(app, ctx);
     poll_close(app);
     removal_modal(app, ctx);
     confirm_modal(app, ctx);
@@ -716,12 +756,28 @@ fn browser_prompt(app: &mut StudioApp, ctx: &egui::Context) {
                 format!("The branch for {id} is on GitHub. Open GitHub's page to create the pull request?"),
                 "Open GitHub's page",
             ),
+            Outcome::Pushed { branch, .. } => (
+                "Branch pushed",
+                format!("{branch} with {id} is pushed. Open its pull or merge request on your git host."),
+                "Open the repository page",
+            ),
         };
         ui.label(RichText::new(format!("\u{E898}  {title}")).heading());
         ui.label(text);
-        ui.label(RichText::new(outcome.url()).monospace().small());
+        if !outcome.url().is_empty() {
+            ui.label(RichText::new(outcome.url()).monospace().small());
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            if outcome.url().is_empty() {
+                if let Outcome::Pushed { branch, .. } = &outcome
+                    && ui.button("Copy branch name").clicked()
+                {
+                    ui.ctx().copy_text(branch.clone());
+                }
+                close = theme::primary(ui, true, "OK").clicked();
+                return;
+            }
             open = theme::primary(ui, true, button).clicked();
             if ui.button("Copy link").clicked() {
                 ui.ctx().copy_text(outcome.url().to_string());
@@ -741,10 +797,14 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
     if !app.promote.modal {
         return;
     }
-    let ids: Vec<String> = app.promote.selected.iter().cloned().collect();
-    let incomplete = ids.iter().any(|id| !app.completion(id).is_complete());
+    let all: Vec<String> = app.promote.selected.iter().cloned().collect();
+    let incomplete = all.iter().any(|id| !app.completion(id).is_complete());
+    // Recipes from someone else's pull request go back to it, not into a new one.
+    let theirs: Vec<(String, ystudio_core::review::PrWork)> =
+        all.iter().filter_map(|id| super::others::work_for(app, id).map(|w| (id.clone(), w))).collect();
+    let ids: Vec<String> = all.iter().filter(|id| !theirs.iter().any(|(t, _)| t == *id)).cloned().collect();
     let base = app.promote.repo.as_ref().and_then(|(_, r, _)| r.as_ref().ok()).map(|r| r.base.clone()).unwrap_or_else(|| "main".into());
-    let tenant_lines = super::tenant::publish_lines(app, &ids);
+    let tenant_lines = super::tenant::publish_lines(app, &all);
     let mut go = false;
     let mut cancel = false;
     let mut save_settings = false;
@@ -752,7 +812,7 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.set_max_width(560.0);
         ui.label(RichText::new("\u{E898}  Open pull requests").heading());
         ui.label(format!(
-            "The Studio cuts branches from {base}, commits each recipe to its shipped path with its evidence, pushes them and opens pull requests. Your checkout is not changed."
+            "The Studio cuts branches from {base}, commits each recipe to its shipped path with its evidence, pushes them and, on GitHub, opens pull requests. Your checkout is not changed."
         ));
         ui.horizontal(|ui| {
             ui.label("New recipes per pull request, up to");
@@ -762,6 +822,12 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
         });
         // What will happen, pull request by pull request.
         egui::ScrollArea::vertical().id_salt("publish-groups").max_height(180.0).show(ui, |ui| {
+            for (id, w) in &theirs {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Push to @{}'s PR #{} ({})", w.author, w.number, w.head_branch)).strong());
+                    ui.label(RichText::new(id).monospace());
+                });
+            }
             for g in groups(app, &ids) {
                 let what = if g.existing {
                     let pr = app.promote.pull_requests.iter().find(|p| p.branch == g.branch).map(|p| format!("#{}", p.number)).unwrap_or_default();
@@ -785,7 +851,7 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
             ui.label(RichText::new("Validation is incomplete").strong().color(theme::amber()));
             ui.label("Some recipes have no passing live test of their current contents. The pull request will say so.");
             egui::ScrollArea::vertical().id_salt("publish-checks").max_height(320.0).show(ui, |ui| {
-                for id in ids.iter().filter(|id| !app.completion(id).is_complete()) {
+                for id in all.iter().filter(|id| !app.completion(id).is_complete()) {
                     ui.add_space(8.0);
                     ui.label(RichText::new(id).strong().monospace());
                     ui.label(RichText::new(evidence(app, id, false).summary()).small());
@@ -845,7 +911,7 @@ fn confirm_modal(app: &mut StudioApp, ctx: &egui::Context) {
     }
     if go {
         app.promote.modal = false;
-        start(app, &ids);
+        start(app, &all);
     }
 }
 
