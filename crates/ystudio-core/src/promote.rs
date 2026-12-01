@@ -169,7 +169,10 @@ impl Outcome {
     }
 }
 
-/// The upstream repository the workspace was cloned from.
+/// The repository pull requests go to: the working repository from settings
+/// ([`Repo::from_url`]), or the clone's `origin` ([`repo`]). Everything is
+/// fetched from and pushed to `remote_url` directly, so the user's clone gets
+/// no new remotes; fetched branches land under `refs/ystudio/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     pub remote_url: String,
@@ -177,6 +180,56 @@ pub struct Repo {
     pub web_url: String,
     /// The upstream default branch, e.g. `main`.
     pub base: String,
+}
+
+impl Repo {
+    /// Resolves `url`'s default branch with `git ls-remote --symref` (run in
+    /// `cwd`), falling back to `main`. Fails when the URL is not GitHub-style
+    /// or git cannot reach it.
+    pub fn from_url(url: &str, cwd: &Path) -> Result<Repo> {
+        let url = url.trim();
+        let web_url = web_url(url).ok_or_else(|| anyhow!("'{url}' is not a GitHub-style repository URL."))?;
+        let git_exe = crate::git::git_exe()?;
+        let out = run_output(&git(&git_exe, cwd, &["ls-remote", "--symref", url, "HEAD"]))?;
+        if !out.success {
+            bail!("Could not reach {url}: {}", last_line(&out));
+        }
+        let base = default_branch(&out.stdout).unwrap_or_else(|| "main".to_string());
+        Ok(Repo { remote_url: url.to_string(), web_url, base })
+    }
+
+    /// Where a fetched `branch` of this repository is kept in the local clone.
+    pub fn tracking_ref(&self, branch: &str) -> String {
+        format!("refs/ystudio/{}/heads/{branch}", repo_slug(self))
+    }
+}
+
+/// The branch named by `ref: refs/heads/<b>\tHEAD` in `git ls-remote --symref` output.
+fn default_branch(ls_remote: &str) -> Option<String> {
+    ls_remote.lines().find_map(|l| {
+        let rest = l.strip_prefix("ref:")?.trim();
+        let (target, name) = rest.split_once(char::is_whitespace)?;
+        (name.trim() == "HEAD").then(|| target.strip_prefix("refs/heads/").map(str::to_string)).flatten()
+    })
+}
+
+/// Fetches `branch` of `repo` into its [`Repo::tracking_ref`] and returns that ref.
+fn fetch_branch(git_exe: &Path, root: &Path, repo: &Repo, branch: &str, log: &mut dyn FnMut(&str)) -> Result<String> {
+    if repo.remote_url.trim().is_empty() {
+        bail!("No repository URL to fetch from.");
+    }
+    let tracking = repo.tracking_ref(branch);
+    run(git_exe, root, &["fetch", "--no-tags", &repo.remote_url, &format!("+refs/heads/{branch}:{tracking}")], log)?;
+    Ok(tracking)
+}
+
+/// The commit `branch` points at on `repo`, or `None` when it does not exist.
+fn remote_branch_sha(git_exe: &Path, root: &Path, repo: &Repo, branch: &str) -> Result<Option<String>> {
+    let out = run_output(&git(git_exe, root, &["ls-remote", &repo.remote_url, &format!("refs/heads/{branch}")]))?;
+    if !out.success {
+        bail!("Could not read {branch} on {}: {}", repo.web_url, last_line(&out));
+    }
+    Ok(out.stdout.split_whitespace().next().map(str::to_string))
 }
 
 /// One open pull request created by the Studio, including the GitHub state
@@ -578,7 +631,9 @@ pub fn retire_merged_recipes(ws: &Workspace, repo: &Repo, prs: &[PullRequestStat
                 .collect();
         }
     };
-    let fetch = run_output(&git(&git_exe, &ws.root, &["fetch", "--prune", "origin", &repo.base]));
+    let tracking = repo.tracking_ref(&repo.base);
+    let refspec = format!("+refs/heads/{}:{tracking}", repo.base);
+    let fetch = run_output(&git(&git_exe, &ws.root, &["fetch", "--no-tags", &repo.remote_url, &refspec]));
     if let Err(error) = fetch.as_ref() {
         return merged
             .into_iter()
@@ -586,7 +641,7 @@ pub fn retire_merged_recipes(ws: &Workspace, repo: &Repo, prs: &[PullRequestStat
                 recipe_id: pr.recipe_id.clone(),
                 retired: false,
                 archive: None,
-                message: format!("Could not refresh origin/{} before cleanup: {error:#}", repo.base),
+                message: format!("Could not refresh {} on {} before cleanup: {error:#}", repo.base, repo.web_url),
             })
             .collect();
     }
@@ -600,7 +655,7 @@ pub fn retire_merged_recipes(ws: &Workspace, repo: &Repo, prs: &[PullRequestStat
                 recipe_id: pr.recipe_id.clone(),
                 retired: false,
                 archive: None,
-                message: format!("Could not refresh origin/{} before cleanup: {detail}", repo.base),
+                message: format!("Could not refresh {} on {} before cleanup: {detail}", repo.base, repo.web_url),
             })
             .collect();
     }
@@ -615,7 +670,7 @@ fn retire_merged_recipe(ws: &Workspace, repo: &Repo, git_exe: &Path, pr: &PullRe
         Err(error) => return Retirement { message: format!("Could not prepare merged-recipe cleanup: {error:#}"), ..unchanged() },
     };
     let remote_path = plan.dest.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/");
-    let object = format!("origin/{}:{remote_path}", repo.base);
+    let object = format!("{}:{remote_path}", repo.tracking_ref(&repo.base));
     let remote = match run_output(&git(git_exe, &ws.root, &["rev-parse", &object])) {
         Ok(output) => output,
         Err(error) => return Retirement { message: format!("Could not identify the merged recipe at {object}: {error:#}"), ..unchanged() },
@@ -696,16 +751,17 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
         Some(exe) => find_open_pull_request(root, repo, exe, branch)?,
         None => None,
     };
-    run(&git_exe, root, &["fetch", "origin", &repo.base], log)?;
-    if existing.is_some() {
-        run(&git_exe, root, &["fetch", "origin", &format!("refs/heads/{branch}:refs/remotes/origin/{branch}")], log)?;
-    }
+    let base_tracking = fetch_branch(&git_exe, root, repo, &repo.base, log)?;
+    let branch_tracking = match existing {
+        Some(_) => Some(fetch_branch(&git_exe, root, repo, branch, log)?),
+        None => None,
+    };
 
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let slug: String = branch.trim_start_matches(BRANCH_PREFIX).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
     let dir = std::env::temp_dir().join(format!("ystudio-pr-{slug}-{stamp}"));
     let dir_s = dir.to_string_lossy().into_owned();
-    let base_ref = existing.as_ref().map_or_else(|| format!("origin/{}", repo.base), |_| format!("origin/{branch}"));
+    let base_ref = branch_tracking.unwrap_or(base_tracking);
     run(&git_exe, root, &["worktree", "add", "--force", "-B", branch, &dir_s, &base_ref], log)?;
     let _cleanup = Worktree { git: &git_exe, repo: root, dir: dir.clone(), branch: branch.to_string() };
 
@@ -770,9 +826,12 @@ pub fn open_group_pull_request(ws: &Workspace, plans: &[(Plan, Evidence)], branc
     run(&git_exe, &dir, &["commit", "-m", &title, "-m", &body], log)?;
     let destination = format!("HEAD:refs/heads/{branch}");
     if existing.is_some() {
-        run(&git_exe, &dir, &["push", "origin", &destination], log)?;
+        run(&git_exe, &dir, &["push", &repo.remote_url, &destination], log)?;
     } else {
-        run(&git_exe, &dir, &["push", "--force-with-lease", "origin", &destination], log)?;
+        // A leftover branch with no open pull request is replaced, but only
+        // if it has not moved since it was read.
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{}", remote_branch_sha(&git_exe, root, repo, branch)?.unwrap_or_default());
+        run(&git_exe, &dir, &["push", &lease, &repo.remote_url, &destination], log)?;
     }
 
     for (plan, _) in plans {
@@ -903,6 +962,16 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_default_branch_and_names_private_tracking_refs() {
+        let out = "ref: refs/heads/trunk\tHEAD\n0123abcd\tHEAD\n";
+        assert_eq!(default_branch(out).as_deref(), Some("trunk"));
+        assert_eq!(default_branch("0123abcd\tHEAD\n"), None);
+        let repo = Repo { remote_url: "git@github.com:o/r.git".into(), web_url: "https://github.com/o/r".into(), base: "main".into() };
+        assert_eq!(repo.tracking_ref("studio/x"), "refs/ystudio/o/r/heads/studio/x");
+        assert!(Repo::from_url("not a url", Path::new(".")).is_err());
+    }
+
+    #[test]
     fn finds_pull_request_urls() {
         assert_eq!(pull_url("https://github.com/o/r/pull/12\n").as_deref(), Some("https://github.com/o/r/pull/12"));
         let err = "a pull request for branch \"studio/x\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7";
@@ -997,7 +1066,7 @@ mod tests {
         std::fs::write(root.join(r"Local\preferences.yaml"), format!("developmentOnly: true\nSharedIcons: '{}'\n", share.path().display())).unwrap();
         let ws = Workspace::open(root, &[], &[]).unwrap();
         let p = plan(&ws, "brave").unwrap();
-        let repo = Repo { remote_url: String::new(), web_url: "https://github.com/o/r".into(), base: "main".into() };
+        let repo = Repo { remote_url: origin.path().to_string_lossy().into_owned(), web_url: "https://github.com/o/r".into(), base: "main".into() };
 
         // A recipe that passed its live test, as the validation ledger records it.
         let tested = crate::validation::recipe_hash(&dev_recipe).unwrap();

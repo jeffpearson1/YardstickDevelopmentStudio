@@ -16,6 +16,9 @@ use ystudio_core::workspace::RecipeLocation;
 use crate::app::{JobKind, Step, StepState, StudioApp, job_log};
 use crate::theme::{self, FluentText as _};
 
+/// The open workspace and the working repository's URL.
+pub(crate) type RepoKey = (PathBuf, String);
+
 /// Each recipe's id and what promoting it produced.
 type Results = Vec<(String, Result<Outcome, String>)>;
 type PullRequestResults = Result<(Vec<PullRequestStatus>, Vec<Retirement>), String>;
@@ -30,8 +33,13 @@ pub struct PromoteState {
     rx: Option<Receiver<Results>>,
     /// Pull requests and compare pages waiting for "open in the browser?".
     pub(crate) prompts: Vec<(String, Outcome)>,
-    /// The upstream repository and `gh`, read once per workspace.
-    pub(crate) repo: Option<(PathBuf, Result<Repo, String>, Option<PathBuf>)>,
+    /// The working repository and `gh`, read once per workspace and
+    /// repository URL (the key).
+    pub(crate) repo: Option<(RepoKey, Result<Repo, String>, Option<PathBuf>)>,
+    /// A repository being read off the UI thread (`git ls-remote`).
+    repo_rx: Option<(RepoKey, Receiver<Result<Repo, String>>)>,
+    /// The clone's own `origin`, when it is not the working repository.
+    other_origin: Option<String>,
     /// The open recipe last pre-selected, so unticking it sticks.
     followed: Option<String>,
     /// Open Studio PRs and the background refresh that populates them.
@@ -60,20 +68,84 @@ impl PromoteState {
     }
 }
 
-/// The repository, re-read when the workspace changes.
-fn repo(app: &mut StudioApp) -> Option<(Result<Repo, String>, Option<PathBuf>)> {
-    let root = app.ws.as_ref()?.root.clone();
-    if app.promote.repo.as_ref().is_none_or(|(r, ..)| *r != root) {
-        let repo = promote::repo(app.ws.as_ref()?).map_err(|e| format!("{e:#}"));
-        let gh = ystudio_core::process::find_program("gh", &[]);
-        app.promote.repo = Some((root, repo, gh));
+/// The working repository (Settings > Repositories), re-read when the
+/// workspace or the working repository changes. When the clone's `origin` is
+/// that repository it is read locally; otherwise `git ls-remote` runs on a
+/// thread and this returns `None` until it answers.
+pub(crate) fn repo(app: &mut StudioApp) -> Option<(Result<Repo, String>, Option<PathBuf>)> {
+    let ws = app.ws.as_ref()?;
+    let key: RepoKey = (ws.root.clone(), app.settings.repo_url.clone());
+    if let Some((pending, rx)) = &app.promote.repo_rx
+        && let Ok(result) = rx.try_recv()
+    {
+        let pending = pending.clone();
+        app.promote.repo_rx = None;
+        // A newer answer (or one set directly) wins over a late one.
+        if pending == key && app.promote.repo.as_ref().is_none_or(|(k, ..)| *k != key) {
+            let gh = ystudio_core::process::find_program("gh", &[]);
+            app.promote.repo = Some((pending, result, gh));
+        }
+    }
+    let cached = app.promote.repo.as_ref().is_some_and(|(k, ..)| *k == key);
+    let reading = app.promote.repo_rx.as_ref().is_some_and(|(k, _)| *k == key);
+    if !cached && !reading {
+        app.promote.repo = None;
         app.promote.pull_requests.clear();
         app.promote.retirements.clear();
         app.promote.pull_requests_error = None;
         app.promote.pull_requests_loaded = false;
         app.promote.pull_requests_rx = None;
+        let url = key.1.clone();
+        let origin = promote::repo(ws);
+        app.promote.other_origin =
+            origin.as_ref().ok().filter(|o| !ystudio_core::settings::same_repo(&o.remote_url, &url)).map(|o| o.web_url.clone());
+        match origin {
+            Ok(origin) if ystudio_core::settings::same_repo(&origin.remote_url, &url) => {
+                let gh = ystudio_core::process::find_program("gh", &[]);
+                app.promote.repo = Some((key, Ok(origin), gh));
+            }
+            _ => {
+                let (tx, rx) = channel();
+                let waker = app.waker.clone();
+                let root = key.0.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Repo::from_url(&url, &root).map_err(|e| format!("{e:#}")));
+                    waker();
+                });
+                app.promote.repo_rx = Some((key, rx));
+            }
+        }
     }
     app.promote.repo.as_ref().map(|(_, r, gh)| (r.clone(), gh.clone()))
+}
+
+/// Switches the working repository and saves the choice.
+pub(crate) fn set_working_repo(app: &mut StudioApp, url: &str) {
+    if ystudio_core::settings::same_repo(&app.settings.repo_url, url) {
+        return;
+    }
+    app.settings.set_working_repo(url);
+    app.save_settings();
+}
+
+/// The working-repository picker, when more than one repository is set up.
+fn repo_picker(app: &mut StudioApp, ui: &mut Ui) {
+    if app.settings.repositories.len() < 2 {
+        return;
+    }
+    let current = app.settings.working_repo().display();
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("publish-repo").selected_text(current).show_ui(ui, |ui| {
+        for r in &app.settings.repositories {
+            let on = ystudio_core::settings::same_repo(&r.url, &app.settings.repo_url);
+            if ui.selectable_label(on, r.display()).on_hover_text(&r.url).clicked() && !on {
+                chosen = Some(r.url.clone());
+            }
+        }
+    });
+    if let Some(url) = chosen {
+        set_working_repo(app, &url);
+    }
 }
 
 /// The evidence committed with `id`, from the install test that validated it
@@ -114,9 +186,17 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
             Some((Ok(r), gh)) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Repository");
+                    repo_picker(app, ui);
                     ui.hyperlink_to(RichText::new(&r.web_url).monospace(), &r.web_url);
                     ui.label(RichText::new(format!("→ {}", r.base)).monospace());
                 });
+                if let Some(o) = &app.promote.other_origin {
+                    ui.label(
+                        RichText::new(format!("This clone came from {o}; pull requests go to the working repository above."))
+                            .small()
+                            .weak(),
+                    );
+                }
                 match gh {
                     Some(_) => ui.label(RichText::new("gh is installed: pull requests are opened for you.").small().weak()),
                     None => ui.label(RichText::new("gh is not installed: the Studio pushes each branch and offers GitHub's page to open the pull request.").small().weak()),
@@ -124,9 +204,18 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                 super::tools::publish_sign_in(app, ui);
             }
             Some((Err(e), _)) => {
-                ui.colored_label(theme::red(), format!("\u{E711}  {e}"));
+                ui.horizontal_wrapped(|ui| {
+                    repo_picker(app, ui);
+                    ui.colored_label(theme::red(), format!("\u{E711}  {e}"));
+                });
             }
-            None => {}
+            None => {
+                ui.horizontal_wrapped(|ui| {
+                    repo_picker(app, ui);
+                    ui.spinner();
+                    ui.weak(format!("Reading {}…", app.settings.working_repo().display()));
+                });
+            }
         }
         match &share {
             Some(s) => ui.label(RichText::new(format!("Icons are copied to the shared icon folder {}.", s.display())).small().weak()),
