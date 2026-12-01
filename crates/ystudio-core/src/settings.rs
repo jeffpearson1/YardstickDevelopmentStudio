@@ -142,22 +142,32 @@ impl RepoEntry {
         Self { url: url.trim().to_string(), label: String::new() }
     }
 
-    /// The label, else `owner/repo`, else the URL.
+    /// The label, else `owner/repo`, else the last two parts of the URL or path.
     pub fn display(&self) -> String {
         if !self.label.trim().is_empty() {
             return self.label.trim().to_string();
         }
-        crate::promote::web_url(&self.url)
-            .and_then(|w| w.splitn(4, '/').nth(3).map(str::to_string))
-            .unwrap_or_else(|| self.url.clone())
+        if let Some(slug) = crate::promote::web_url(&self.url).and_then(|w| w.splitn(4, '/').nth(3).map(str::to_string)) {
+            return slug;
+        }
+        let url = normalized(&self.url);
+        let parts: Vec<&str> = url.rsplit(['/', ':']).filter(|p| !p.is_empty()).take(2).collect();
+        if parts.is_empty() { self.url.clone() } else { parts.into_iter().rev().collect::<Vec<_>>().join("/") }
     }
+}
+
+/// A remote without a trailing `/` or `.git`, with `/` for `\`.
+fn normalized(url: &str) -> String {
+    let u = url.trim().replace('\\', "/");
+    let u = u.trim_end_matches('/');
+    u.strip_suffix(".git").unwrap_or(u).to_string()
 }
 
 /// The same repository however its URL is spelled (case, `.git`, ssh vs https).
 pub fn same_repo(a: &str, b: &str) -> bool {
     match (crate::promote::web_url(a), crate::promote::web_url(b)) {
         (Some(x), Some(y)) => x.eq_ignore_ascii_case(&y),
-        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => normalized(a).eq_ignore_ascii_case(&normalized(b)),
     }
 }
 
@@ -350,6 +360,11 @@ mod tests {
         s.normalize_repositories();
         assert_eq!(s.repo_url, "https://github.com/acme/Yardstick");
         assert!(same_repo("ssh://git@github.com/a/b.git", "https://github.com/A/b"));
+        // Any git remote: other hosts, nested groups and folders.
+        assert!(same_repo(r"C:\repos\bare.git", "c:/repos/bare/"));
+        assert_eq!(RepoEntry::new(r"C:\repos\bare.git").display(), "repos/bare");
+        assert_eq!(RepoEntry::new("https://dev.azure.com/org/proj/_git/yardstick").display(), "_git/yardstick");
+        assert_eq!(RepoEntry::new("git@gitlab.example.com:group/sub/yardstick.git").display(), "sub/yardstick");
     }
 
     #[test]

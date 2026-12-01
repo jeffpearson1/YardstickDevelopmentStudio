@@ -23,6 +23,8 @@ pub struct OthersState {
     rx: Option<Receiver<Result<Vec<OthersPr>, String>>>,
     pub(crate) loaded: bool,
     error: Option<String>,
+    /// The working repository is not on GitHub, where `gh` lists pull requests.
+    not_github: bool,
     /// Where each Development recipe from a pull request came from, read once per workspace.
     ledger: Option<(PathBuf, PrLedger)>,
     /// "Move your copies aside?" before bringing a pull request in.
@@ -68,6 +70,12 @@ pub(crate) fn refresh(app: &mut StudioApp) {
     }
     let Some(root) = app.ws.as_ref().map(|w| w.root.clone()) else { return };
     let Some((Ok(repo), gh)) = super::promote::repo(app) else { return };
+    app.promote.others.not_github = !repo.is_github();
+    if app.promote.others.not_github {
+        app.promote.others.loaded = true;
+        app.promote.others.prs.clear();
+        return;
+    }
     let Some(gh) = gh else {
         app.promote.others.loaded = true;
         app.promote.others.error = Some("Install and sign in to GitHub CLI to list pull requests from others.".into());
@@ -235,6 +243,10 @@ pub(crate) fn section(app: &mut StudioApp, ui: &mut Ui) {
             .small()
             .weak(),
     );
+    if app.promote.others.not_github {
+        ui.weak("Pull requests from others are listed for GitHub repositories only.");
+        return;
+    }
     if let Some(error) = app.promote.others.error.clone() {
         theme::banner(ui, theme::red(), |ui| {
             ui.label(error);
