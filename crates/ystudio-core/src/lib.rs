@@ -30,6 +30,7 @@ pub mod tenant;
 pub mod update;
 pub mod usage;
 pub mod validation;
+pub mod vm;
 pub mod workspace;
 pub mod ylog;
 

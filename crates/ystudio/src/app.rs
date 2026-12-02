@@ -153,6 +153,8 @@ pub enum JobKind {
     InstallTool,
     /// The read-only tenant connection check; `result` is the report it writes.
     TenantCheck { result: PathBuf },
+    /// The read-only test VM check of this computer; `result` is the report it writes.
+    VmCheck { result: PathBuf },
     /// A real Yardstick run of one recipe on the tenant. `dir` holds the staged
     /// overrides to put back when it ends; `result` is the report it writes.
     TenantRun { recipe_id: String, dir: PathBuf, result: PathBuf },
@@ -437,6 +439,7 @@ pub struct StudioApp {
     pub settings_ui: views::settings::SettingsState,
     pub setup: views::setup::SetupState,
     pub tenant_ui: views::tenant::TenantState,
+    pub vm_ui: views::vm::VmUiState,
     pub overrides_ui: views::overrides::OverridesState,
     pub tools: views::tools::ToolsState,
     /// The UAC prompt was just answered: bring the window back to the front,
@@ -498,7 +501,7 @@ impl StudioApp {
         let mut settings = Settings::default();
         settings.set_working_repo("test://no-network");
         let mut app = Self {
-            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), overrides_ui: Default::default(), settings,
+            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), vm_ui: Default::default(), overrides_ui: Default::default(), settings,
             ws: Some(ws), ws_error: None, view: View::Batch, recipes: Vec::new(),
             ws_cache: WsCache::default(), recipe: None, jobs: Vec::new(), next_job: 1,
             console_job: None, console_open: false, waker: Arc::new(|| {}),
@@ -542,6 +545,7 @@ impl StudioApp {
             settings_ui: views::settings::SettingsState::new(&settings),
             setup: Default::default(),
             tenant_ui: Default::default(),
+            vm_ui: Default::default(),
             overrides_ui: Default::default(),
             settings,
             ws: None,
@@ -1481,6 +1485,7 @@ impl StudioApp {
             }
             JobKind::InstallTool => views::tools::install_finished(self, ok),
             JobKind::TenantCheck { result } => views::tenant::check_finished(self, ok, &result),
+            JobKind::VmCheck { result } => views::vm::check_finished(self, ok, &result),
             JobKind::TenantRun { recipe_id, dir, result } => views::tenant::run_finished(self, &recipe_id, &dir, &result, ok, started),
             JobKind::TenantRemove { recipe_id, result } => views::tenant::remove_finished(self, &recipe_id, ok, &result),
             JobKind::PluginStep { plugin, dir, step, result, purpose, .. } => {

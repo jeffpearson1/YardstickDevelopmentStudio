@@ -42,6 +42,8 @@ yardstick-studio.exe
     │                    input), and the command that connects a clone to Intune
     ├─ tenant/run.rs     the run (one Yardstick command, temporary override staged and restored), removal of the
     │                    one test app a run recorded, and the informational `tenant-validated.json` ledger
+    ├─ vm.rs             the Hyper-V test VM: its settings, the record of the built VM (`VmState`), which machine a
+    │                    live test uses (`default_target`), and a read-only, unelevated check of this computer
     ├─ git.rs            git clone/fetch/pull (ff-only) and ahead/behind status; finds git after a PATH refresh
     ├─ update.rs         self-update: latest GitHub release, SHA-256-verified MSI download, install-and-relaunch helper
     ├─ plugin.rs         plugins: plugin.yaml manifest + validation, zip install/update/uninstall with integrity
@@ -321,6 +323,36 @@ Both extraction and authoring prompts prefer authoritative vendor internet downl
 Shared-media links are preserved as fallback context, not used as the vendor start page.
 `manualDownload: true` is appropriate only when legitimate unattended vendor downloads are
 unavailable, with the reason and attempted sources documented by the agent.
+
+### Test machine (`vm.rs`)
+
+Live install tests can run in a Hyper-V Windows 11 virtual machine instead of on the Studio's own
+computer, so nothing a recipe installs stays behind. The VM is built once from volume-license media
+the user provides (an ISO; the Studio never downloads Windows), kept up to date, and saved as the
+`YDS-Clean` checkpoint. Every live test restores that checkpoint first.
+
+- **Settings (`VmSettings`).** The ISO, the VM's name and folder (default
+  `%ProgramData%\YardstickStudio\VMs`), processors, memory and disk (Windows 11's minimums are
+  enforced: 2, 4 GB, 64 GB), the NAT network (a private `/16`–`/29`; default `192.168.250.0/24`),
+  whether to keep a checkpoint after a failed test, and the update reminder (default 7 days). The
+  name, folder, disk and network are fixed once the VM is built, so a change cannot orphan it.
+- **The VM record (`VmState`).** `%APPDATA%\YardstickStudio\vm\state.json`, written by the
+  elevated worker after a build or maintenance: the VM's name and Hyper-V id, its checkpoint and
+  when it was taken, and the guest's edition and build. The unelevated Studio cannot ask Hyper-V
+  itself (every Hyper-V cmdlet needs administrator rights), so this record is what it shows.
+  A record that names another VM than the settings, or has no clean checkpoint, is not ready.
+- **Default target.** `default_target` picks the VM when it is ready and *Run live tests in the VM
+  once it is ready* is on (the default). With it off, tests run on this computer and the VM is a
+  per-run choice.
+- **Check this computer.** An embedded script (`vm/check.ps1`, run with `-File` and a JSON input,
+  like the tenant preflight) reads, unelevated, whether Hyper-V's service and module are present,
+  whether the user is an administrator, processors, free memory, free space on the VM folder's drive,
+  the ISO, and whether the NAT network overlaps an address this computer already uses. It never
+  calls a Hyper-V cmdlet and changes nothing.
+
+Hyper-V operations (build, test, maintenance) will run in the elevated worker as new request types
+that it rebuilds itself, keeping one UAC prompt per run. The VM reaches the internet through a
+Studio-owned internal switch with NAT, never the host's own network.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

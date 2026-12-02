@@ -22,6 +22,7 @@ pub mod tools;
 pub mod update;
 pub mod ylog;
 pub mod usage;
+pub mod vm;
 
 use eframe::egui::{self, RichText, Ui};
 
