@@ -202,6 +202,28 @@ pub struct OpenRecipe {
     pub rename: Option<crate::views::RenameDraft>,
     /// The parse of `text` at some revision; see [`OpenRecipe::take_parsed`].
     pub parsed: Option<ParsedRecipe>,
+    /// The file's modification time and length when `saved` was read or
+    /// written, to notice a change made elsewhere (git, another editor, the agent).
+    pub disk_stamp: Option<(std::time::SystemTime, u64)>,
+    /// When the file was last looked at.
+    pub disk_checked: Option<Instant>,
+    /// The file changed or went away on disk, and the Studio could not simply
+    /// reload it because of unsaved edits.
+    pub conflict: Option<DiskConflict>,
+}
+
+/// How the open recipe's file disagrees with the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskConflict {
+    /// It was changed elsewhere while there are unsaved edits; `disk` is its text now.
+    Changed { disk: String },
+    /// It was deleted or moved.
+    Deleted,
+}
+
+/// The modification time and length of `path`, if it can be read.
+pub fn disk_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 pub struct ParsedRecipe {
@@ -230,6 +252,21 @@ impl OpenRecipe {
 
     pub fn changed(&mut self) {
         self.rev += 1;
+    }
+
+    /// Replaces the editor's text with `text` as read from disk, keeping the
+    /// page and section shown.
+    pub fn load_from_disk(&mut self, text: String) {
+        self.text.clone_from(&text);
+        self.saved = text;
+        self.disk_stamp = disk_stamp(&self.path);
+        self.conflict = None;
+        self.designer_bufs.clear();
+        self.bufs_rev = 0;
+        self.parsed = None;
+        self.accept_comment_loss = false;
+        self.lint_rev = 0;
+        self.changed();
     }
 }
 
@@ -409,6 +446,8 @@ pub struct StudioApp {
     pub elevation: crate::elevation::State,
     pub plugins: crate::plugins::Host,
     pub plugins_ui: views::plugins::ManagerState,
+    /// The window had the keyboard focus last frame.
+    was_focused: bool,
 }
 
 pub struct BenchState {
@@ -471,7 +510,7 @@ impl StudioApp {
             batch: Default::default(), icons: Default::default(), runs_ui: Default::default(),
             docs: Default::default(), promote: Default::default(), update: Default::default(), workflow: Default::default(),
             elevation: Default::default(), tools: views::tools::ToolsState::fixed(), refocus: false,
-            plugins: Default::default(), plugins_ui: Default::default(),
+            plugins: Default::default(), plugins_ui: Default::default(), was_focused: true,
         };
         app.refresh_recipes();
         app
@@ -548,6 +587,7 @@ impl StudioApp {
             refocus: false,
             plugins: crate::plugins::Host::load(&ystudio_core::plugin::default_dir()),
             plugins_ui: Default::default(),
+            was_focused: true,
         };
         theme::install_fonts(egui_ctx);
         app.apply_theme(egui_ctx);
@@ -1023,7 +1063,13 @@ impl StudioApp {
             show_all_fields: false,
             parsed: None,
             rename: None,
+            disk_stamp: None,
+            disk_checked: Some(Instant::now()),
+            conflict: None,
         });
+        if let Some(r) = &mut self.recipe {
+            r.disk_stamp = disk_stamp(&r.path);
+        }
         self.relint();
     }
 
@@ -1053,12 +1099,18 @@ impl StudioApp {
             self.error("This recipe is read-only.");
             return false;
         }
+        if matches!(r.conflict, Some(DiskConflict::Changed { .. })) {
+            self.error("The file was changed on disk. Choose Reload from disk or Keep my edits in the bar above first.");
+            return false;
+        }
         if let Some(dir) = r.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         match std::fs::write(&r.path, &r.text) {
             Ok(()) => {
                 r.saved = r.text.clone();
+                r.disk_stamp = disk_stamp(&r.path);
+                r.conflict = None;
                 let msg = format!("Saved {}", r.path.display());
                 self.refresh_recipes();
                 self.notify(msg);
@@ -1440,16 +1492,76 @@ impl StudioApp {
         }
     }
 
-    /// Re-reads the open recipe from disk when it has no unsaved edits.
+    /// Re-reads the open recipe from disk now, after something that may have
+    /// changed it (a pull, a branch switch, Refresh).
     pub(crate) fn reload_clean_recipe(&mut self) {
-        let Some(r) = &self.recipe else { return };
-        if r.dirty() {
+        self.check_recipe_on_disk(true);
+    }
+
+    /// Notices a change to the open recipe's file made outside the editor. A
+    /// recipe without unsaved edits is reloaded; one with edits gets a
+    /// [`DiskConflict`] for the user to resolve. Cheap: unless `now`, it looks
+    /// at the file's time and size at most every couple of seconds, and reads
+    /// it only when they change.
+    pub(crate) fn check_recipe_on_disk(&mut self, now: bool) {
+        let Some(r) = &mut self.recipe else { return };
+        if !now && r.disk_checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
             return;
         }
-        let on_disk = ystudio_core::read_text(&r.path).ok();
-        if on_disk.as_deref() != Some(r.saved.as_str()) && r.path.is_file() {
-            let p = r.path.clone();
-            self.open_recipe(&p);
+        r.disk_checked = Some(Instant::now());
+        let Some(stamp) = disk_stamp(&r.path) else {
+            if !r.path.exists() && r.conflict != Some(DiskConflict::Deleted) {
+                r.conflict = Some(DiskConflict::Deleted);
+            }
+            return;
+        };
+        if !now && r.disk_stamp == Some(stamp) && r.conflict.is_none() {
+            return;
+        }
+        let Ok(text) = ystudio_core::read_text(&r.path) else { return };
+        r.disk_stamp = Some(stamp);
+        if text == r.saved {
+            // Touched but not changed, or back as it was.
+            r.conflict = None;
+            return;
+        }
+        if text == r.text {
+            // The file now holds exactly the editor's text.
+            r.saved = text;
+            r.conflict = None;
+            return;
+        }
+        if r.dirty() {
+            r.conflict = Some(DiskConflict::Changed { disk: text });
+            return;
+        }
+        let id = r.id.clone();
+        r.load_from_disk(text);
+        self.relint();
+        self.notify(format!("Reloaded {id}: its file changed on disk."));
+    }
+
+    /// Throws the editor's text away for the file as it is on disk.
+    pub(crate) fn reload_from_disk(&mut self) {
+        let Some(r) = &mut self.recipe else { return };
+        match ystudio_core::read_text(&r.path) {
+            Ok(text) => {
+                r.load_from_disk(text);
+                self.relint();
+            }
+            Err(e) => {
+                let msg = format!("Could not read {}: {e}", r.path.display());
+                self.error(msg);
+            }
+        }
+    }
+
+    /// Keeps the editor's text over a change made on disk: it stays unsaved,
+    /// and saving writes it over the file.
+    pub(crate) fn keep_my_edits(&mut self) {
+        let Some(r) = &mut self.recipe else { return };
+        if let Some(DiskConflict::Changed { disk }) = r.conflict.take() {
+            r.saved = disk;
         }
     }
 
@@ -2210,6 +2322,11 @@ impl StudioApp {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
         self.poll_jobs();
+        // Coming back to the window is when an outside change is likely.
+        let focused = ctx.input(|i| i.focused);
+        let refocused = focused && !std::mem::replace(&mut self.was_focused, focused);
+        self.was_focused = focused;
+        self.check_recipe_on_disk(refocused);
         views::update::poll(self);
         views::plugins::poll(self);
         views::overrides::poll(self);

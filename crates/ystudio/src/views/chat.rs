@@ -59,6 +59,9 @@ pub struct ChatState {
     focus_composer: bool,
     /// Bring the selected tab into view on the next frame.
     scroll_to_tab: bool,
+    /// Tabs the user closed, with how their conversation stood then. A closed
+    /// tab stays hidden until something new happens in it.
+    closed: HashMap<String, ClosedAt>,
     /// Stepping through the conversation's own earlier messages with Up/Down.
     recall: Option<Recall>,
     /// The names of the files attached to the message being sent, for the
@@ -83,6 +86,26 @@ struct Recall {
 pub enum Said {
     Nothing,
     Studio(String),
+}
+
+/// How a conversation stood when its tab was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClosedAt {
+    updated: u64,
+    messages: usize,
+    active: bool,
+}
+
+impl ClosedAt {
+    fn of(t: &Thread, status: Status) -> Self {
+        ClosedAt { updated: t.updated, messages: t.messages.len(), active: status.is_active() }
+    }
+
+    /// Nothing new has happened since: no message, and the agent has not
+    /// started working on it.
+    fn still(&self, t: &Thread, status: Status) -> bool {
+        t.updated <= self.updated && t.messages.len() == self.messages && (self.active || !status.is_active())
+    }
 }
 
 /// What a finished turn did, for the caller deciding whether checks follow.
@@ -190,7 +213,11 @@ pub fn tabs(app: &StudioApp) -> Vec<(String, String, Status)> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut v: Vec<(&Thread, Status)> = app.chat.threads.iter()
         .map(|t| (t, status_of(app, t)))
-        .filter(|(t, s)| *s != Status::Idle || app.chat.selected.as_deref() == Some(t.key.as_str()) || (!t.messages.is_empty() && now.saturating_sub(t.updated) < TAB_IDLE_SECS))
+        .filter(|(t, s)| {
+            let selected = app.chat.selected.as_deref() == Some(t.key.as_str());
+            let closed = app.chat.closed.get(&t.key).is_some_and(|at| at.still(t, *s));
+            selected || (!closed && (*s != Status::Idle || (!t.messages.is_empty() && now.saturating_sub(t.updated) < TAB_IDLE_SECS)))
+        })
         .collect();
     v.sort_by(|a, b| a.0.created.cmp(&b.0.created).then(a.0.key.cmp(&b.0.key)));
     v.into_iter().map(|(t, s)| (t.key.clone(), t.title.clone(), s)).collect()
@@ -694,7 +721,29 @@ fn icon_button(glyph: &str) -> egui::Button<'static> {
 
 /// One row: the conversations' dots (or the panel's name when there are none)
 /// and the panel's actions; under it, the selected conversation's recipe.
+/// Closes a tab: the conversation is kept, and its tab comes back when
+/// something new happens in it. Closing the selected tab selects a neighbour.
+fn close_tab(app: &mut StudioApp, key: &str) {
+    let shown = tabs(app);
+    if let Some(t) = app.chat.threads.iter().find(|t| t.key == key) {
+        let at = ClosedAt::of(t, status_of(app, t));
+        app.chat.closed.insert(key.to_string(), at);
+    }
+    if app.chat.selected.as_deref() == Some(key) {
+        let at = shown.iter().position(|(k, _, _)| k == key).unwrap_or(0);
+        let next = shown.get(at + 1).or_else(|| at.checked_sub(1).and_then(|i| shown.get(i))).map(|(k, _, _)| k.clone());
+        app.chat.selected = next;
+        app.chat.earlier = 0;
+        app.chat.scroll_to_tab = true;
+    }
+}
+
 fn header(app: &mut StudioApp, ui: &mut Ui) {
+    // A conversation chosen any other way (a status dot, opening its recipe)
+    // has its tab back.
+    if let Some(k) = &app.chat.selected {
+        app.chat.closed.remove(k);
+    }
     let dots = tabs(app);
     let key = app.chat.selected.clone();
     let thread = key.as_ref().and_then(|k| app.chat.threads.iter().find(|t| &t.key == k));
@@ -702,6 +751,7 @@ fn header(app: &mut StudioApp, ui: &mut Ui) {
     let working = thread.is_some_and(|t| status_of(app, t).is_active());
     let recipe = thread.and_then(|t| t.recipe.clone()).or_else(|| key.clone().filter(|k| !k.starts_with("new-")));
     let mut pick = None;
+    let mut close_tab_key = None;
     let mut new = false;
     let mut close = false;
     let mut action = None;
@@ -712,16 +762,20 @@ fn header(app: &mut StudioApp, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.label(RichText::new("Chat").semibold());
         } else {
+            // The wheel scrolls the tabs sideways, as tilting it does.
+            ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal().id_salt("chat-dots").max_width((ui.available_width() - actions_width).max(40.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (k, title, status) in &dots {
                         let selected = key.as_deref() == Some(k.as_str());
-                        let response = theme::status_tab(ui, *status, selected, title);
+                        let tab = theme::status_tab(ui, *status, selected, title);
                         if selected && app.chat.scroll_to_tab {
-                            response.scroll_to_me(None);
+                            tab.response.scroll_to_me(None);
                         }
-                        if response.clicked() {
+                        if tab.close {
+                            close_tab_key = Some(k.clone());
+                        } else if tab.response.clicked() {
                             pick = Some(k.clone());
                         }
                     }
@@ -756,6 +810,9 @@ fn header(app: &mut StudioApp, ui: &mut Ui) {
                 .on_hover_text("More");
         });
     });
+    if let Some(k) = close_tab_key {
+        close_tab(app, &k);
+    }
     if let Some(k) = pick {
         app.chat.scroll_to_tab = true;
         app.chat.selected = Some(k);
@@ -1512,6 +1569,42 @@ mod tests {
         app.view = View::TestBench;
         drop(&mut app);
         assert_eq!(app.agent.draft.attachments, std::slice::from_ref(&log));
+    }
+
+    #[test]
+    fn a_closed_tab_stays_hidden_until_something_new_happens() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        for (n, id) in ["one", "two", "three"].into_iter().enumerate() {
+            let mut t = Thread::for_recipe(id);
+            t.created += n as u64;
+            t.say(Role::User, "hello", Detail::default());
+            app.chat.threads.push(t);
+        }
+        let keys = |app: &StudioApp| tabs(app).into_iter().map(|(k, _, _)| k).collect::<Vec<_>>();
+        assert_eq!(keys(&app), ["one", "two", "three"]);
+
+        // Closing the selected tab selects the next one, and keeps the conversation.
+        app.chat.selected = Some("two".into());
+        close_tab(&mut app, "two");
+        assert_eq!(app.chat.selected.as_deref(), Some("three"));
+        assert_eq!(keys(&app), ["one", "three"]);
+        assert_eq!(app.chat.threads.len(), 3);
+
+        // The last tab falls back to the one before it.
+        close_tab(&mut app, "three");
+        assert_eq!(app.chat.selected.as_deref(), Some("one"));
+
+        // A new message brings a tab back, even within the same second.
+        let i = index(&app, "two").unwrap();
+        app.chat.threads[i].say(Role::Agent, "done", Detail::default());
+        assert_eq!(keys(&app), ["one", "two"]);
+
+        // Choosing a conversation another way brings its tab back for good.
+        app.chat.selected = Some("three".into());
+        app.chat.open = true;
+        crate::workflow::tests::render(&mut app, "chat-tabs", 1400, 900);
+        assert!(!app.chat.closed.contains_key("three"));
     }
 
     #[test]

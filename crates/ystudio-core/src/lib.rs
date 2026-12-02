@@ -23,6 +23,7 @@ pub mod recipe;
 pub mod results;
 pub mod review;
 pub mod settings;
+pub mod textdiff;
 pub mod setup;
 pub mod tenant;
 pub mod update;

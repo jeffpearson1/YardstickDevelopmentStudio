@@ -720,18 +720,32 @@ pub fn paint_status_dot(ui: &Ui, c: egui::Pos2, status: ystudio_core::chat::Stat
     }
 }
 
+/// What a conversation tab was asked to do.
+pub struct TabResponse {
+    pub response: Response,
+    /// Its close button was clicked, or the tab was middle-clicked.
+    pub close: bool,
+}
+
 /// A conversation tab: its status dot and name, cut to [`TAB_MAX_TEXT`] with
-/// `…`. `selected` draws the accent underline of a selected pivot.
-pub fn status_tab(ui: &mut Ui, status: ystudio_core::chat::Status, selected: bool, name: &str) -> Response {
+/// `…`, and a close button that shows while the tab is hovered or selected
+/// (its space is always kept, so tabs do not shift). `selected` draws the
+/// accent underline of a selected pivot.
+pub fn status_tab(ui: &mut Ui, status: ystudio_core::chat::Status, selected: bool, name: &str) -> TabResponse {
+    const CLOSE_W: f32 = 20.0;
     let p = palette();
     let font = egui::TextStyle::Small.resolve(ui.style());
     let color = if selected { p.text } else { p.text_secondary };
     let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(TAB_MAX_TEXT);
     let galley = ui.painter().layout_job(job);
-    let (rect, resp) = ui.allocate_exact_size(vec2(24.0 + galley.size().x + 10.0, 28.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0 + galley.size().x + 4.0 + CLOSE_W, 28.0), egui::Sense::click());
     let spoken = format!("{name}, {}", status.label().to_lowercase());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, &spoken));
+    let close_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - CLOSE_W / 2.0 - 2.0, rect.center().y - 1.0), vec2(18.0, 18.0));
+    let close = ui.interact(close_rect, resp.id.with("close"), egui::Sense::click());
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {name}")));
+    let show_close = selected || resp.hovered() || close.hovered() || close.has_focus();
     if ui.is_rect_visible(rect) {
         let back = rect.shrink2(vec2(1.0, 2.0));
         if resp.is_pointer_button_down_on() {
@@ -748,8 +762,17 @@ pub fn status_tab(ui: &mut Ui, status: ystudio_core::chat::Status, selected: boo
             let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 1.0));
             ui.painter().rect_filled(bar, 1.5, p.accent);
         }
+        if show_close {
+            if close.hovered() || close.has_focus() {
+                ui.painter().rect_filled(close_rect, 3, p.subtle_pressed);
+            }
+            ui.painter().text(close_rect.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, FontId::new(9.0, icon_family()), if close.hovered() { p.text } else { p.text_secondary });
+        }
     }
-    resp.on_hover_text(format!("{name} · {}", status.label()))
+    let close_clicked = close.on_hover_text("Close the tab. The conversation is kept, and its tab comes back when something new happens in it.").clicked();
+    let close = close_clicked || resp.middle_clicked();
+    let response = resp.on_hover_text(format!("{name} · {}\nMiddle-click to close", status.label()));
+    TabResponse { response, close }
 }
 
 /// The widest a conversation tab's name is drawn before it is cut.
