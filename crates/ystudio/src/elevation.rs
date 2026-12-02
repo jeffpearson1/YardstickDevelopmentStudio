@@ -84,7 +84,7 @@ pub fn poll(app: &mut StudioApp) {
 }
 
 fn in_use(app: &StudioApp) -> bool {
-    crate::workflow::busy(app) || !app.batch.queue.is_empty()
+    crate::workflow::busy(app) || !app.batch.queue.is_empty() || crate::views::vm::building(app)
 }
 
 /// Starts a system-context live install test in the elevated worker.
@@ -116,6 +116,11 @@ pub fn badge(app: &StudioApp, ui: &mut Ui) {
             "Waiting for UAC approval".to_string(),
             theme::amber(),
             "Approve the UAC prompt for Yardstick Development Studio to run this run's system-context live tests.".to_string(),
+        ),
+        State::Ready { session, since, .. } if crate::views::vm::building(app) => (
+            "Elevated session · building the test VM".to_string(),
+            theme::blue(),
+            format!("A hidden elevated worker (PID {}) started {} ago is building the test VM. It closes when the build ends.", session.worker_pid, fmt_duration(since.elapsed())),
         ),
         State::Ready { session, since, tests } => (
             format!("Elevated session · {tests} live test(s)"),

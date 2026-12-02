@@ -155,6 +155,8 @@ pub enum JobKind {
     TenantCheck { result: PathBuf },
     /// The read-only test VM check of this computer; `result` is the report it writes.
     VmCheck { result: PathBuf },
+    /// Building the test VM in the elevated worker; its result is its last output line.
+    VmBuild,
     /// A real Yardstick run of one recipe on the tenant. `dir` holds the staged
     /// overrides to put back when it ends; `result` is the report it writes.
     TenantRun { recipe_id: String, dir: PathBuf, result: PathBuf },
@@ -1220,6 +1222,7 @@ impl StudioApp {
         }
         self.poll_scan();
         self.poll_git_status();
+        views::vm::poll(self);
         crate::elevation::poll(self);
         crate::workflow::poll(self);
         views::chat::poll(self);
@@ -1486,6 +1489,7 @@ impl StudioApp {
             JobKind::InstallTool => views::tools::install_finished(self, ok),
             JobKind::TenantCheck { result } => views::tenant::check_finished(self, ok, &result),
             JobKind::VmCheck { result } => views::vm::check_finished(self, ok, &result),
+            JobKind::VmBuild => views::vm::build_finished(self, id),
             JobKind::TenantRun { recipe_id, dir, result } => views::tenant::run_finished(self, &recipe_id, &dir, &result, ok, started),
             JobKind::TenantRemove { recipe_id, result } => views::tenant::remove_finished(self, &recipe_id, ok, &result),
             JobKind::PluginStep { plugin, dir, step, result, purpose, .. } => {
@@ -2382,6 +2386,7 @@ impl StudioApp {
         views::ylog::modal(self, &ctx);
         views::testbench::live_modal(self, &ctx);
         views::tenant::run_modal(self, &ctx);
+        views::vm::build_modal(self, &ctx);
         views::tenant::remove_dialog(self, &ctx);
         views::promote::modals(self, &ctx);
         crate::workflow::modal(self, &ctx);

@@ -305,11 +305,12 @@ repair attempt, user-scope recipes continue, and *Retry elevation* asks again. A
 badge and a line above the run's progress show the session state; batch items show which
 step is running and, once done, whether the live test ran elevated.
 
-The worker accepts exactly two requests over its pipe: run an install test for one recipe
-file, or cancel one. It reopens the workspace with the Studio's production and trusted
+The worker accepts three requests over its pipe: run an install test for one recipe
+file, build the test VM (see *Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
 folder lists, accepts only `pwsh.exe`/`powershell.exe`, refuses `-Force`, and rebuilds the
 command itself through `harness::build`, so the core's production and path refusals still
-apply. It never runs a command line it is sent. Two one-way pipes are used because
+apply. For a VM build it checks the settings again and runs the build script embedded in its
+own executable. It never runs a command line it is sent. Two one-way pipes are used because
 synchronous reads and writes on a single handle serialise. Both pipes allow one instance
 (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local clients only. The Studio checks the client's
 PID against the process it launched. The worker checks the server's PID against its
@@ -337,7 +338,7 @@ the user provides (an ISO; the Studio never downloads Windows), kept up to date,
   whether to keep a checkpoint after a failed test, and the update reminder (default 7 days). The
   name, folder, disk and network are fixed once the VM is built, so a change cannot orphan it.
 - **The VM record (`VmState`).** `%APPDATA%\YardstickStudio\vm\state.json`, written by the
-  elevated worker after a build or maintenance: the VM's name and Hyper-V id, its checkpoint and
+  Studio from the result an elevated build or maintenance reports: the VM's name and Hyper-V id, its checkpoint and
   when it was taken, and the guest's edition and build. The unelevated Studio cannot ask Hyper-V
   itself (every Hyper-V cmdlet needs administrator rights), so this record is what it shows.
   A record that names another VM than the settings, or has no clean checkpoint, is not ready.
@@ -350,9 +351,49 @@ the user provides (an ISO; the Studio never downloads Windows), kept up to date,
   the ISO, and whether the NAT network overlaps an address this computer already uses. It never
   calls a Hyper-V cmdlet and changes nothing.
 
-Hyper-V operations (build, test, maintenance) will run in the elevated worker as new request types
-that it rebuilds itself, keeping one UAC prompt per run. The VM reaches the internet through a
-Studio-owned internal switch with NAT, never the host's own network.
+**Building the VM.** *Build the VM…* (offered while no VM is recorded) opens a confirmation that
+lists the VM, the edition, the folder and the switch and NAT network it adds, and asks the user
+to acknowledge the change to this computer. Confirming starts the elevated session (one UAC
+prompt); `views::vm::poll` then sends the worker a `VmBuild` request. A pending or running build
+counts as using the session, so it stays open until the build ends; the status-bar badge says
+the worker is building the VM.
+
+The worker locks `%ProgramData%\YardstickStudio\Worker` to SYSTEM and Administrators
+(`vm::secure_dir`: owner Administrators, inheritance removed, applied to what is already there),
+writes the embedded `vm/build.ps1` and its input into a per-job folder there, runs it with
+Windows PowerShell 5.1 (the DISM cmdlets are unreliable in PowerShell 7), and deletes the folder
+when it ends. An unelevated process therefore cannot swap the script between writing and running.
+The script:
+
+1. creates the internal switch (gateway: the network's first address on the host adapter) and
+   the `NetNat` for the configured prefix, if missing; any other switch or NAT is left alone, and
+   a non-internal switch of the same name is refused;
+2. mounts the ISO read-only, picks the `Windows 11 Enterprise` image (anything else is refused
+   with the editions it found), creates the dynamic VHDX (GPT: EFI, MSR, Windows), applies the
+   image, runs `bcdboot /f UEFI`, and writes `Windows\Panther\unattend.xml`: computer name (the VM
+   name cut to 15 characters), the image's language, this computer's time zone, OOBE skipped, a
+   local administrator `ydsadmin` with a random password, and automatic sign-in;
+3. saves that credential with `Export-Clixml` (DPAPI, this user only) in the locked folder;
+4. creates a Generation 2 VM with static memory, Secure Boot (`MicrosoftWindows`), a vTPM with a
+   local key protector, Standard checkpoints, automatic checkpoints off and the guest service
+   interface on, and starts it;
+5. waits (up to 45 minutes) until PowerShell Direct reaches the desktop, then over PowerShell
+   Direct sets the guest's static address (the network's second address) and this computer's DNS
+   servers, turns off automatic updates by policy (the Studio installs them), stops sleep, sets
+   the execution policy to RemoteSigned, removes the unattend file, checks internet access, copies
+   `powershell-yaml` from this computer, and tries KMS activation (reported, never required);
+6. lets Windows settle for a minute and takes the `YDS-Clean` checkpoint with the VM running.
+
+It ends with `YDS-RESULT {json}` on stdout. The Studio reads that line from the job's output (it
+cannot read the locked folder) and writes `VmState`. A failure after the VM exists leaves it
+turned off for inspection; the next build removes a VM that carries the Studio's note and has no
+`YDS-Clean` checkpoint, and a VM folder only when it holds the Studio's `yds-build.txt` marker.
+Restoring a Standard checkpoint taken while running leaves the VM *Saved* (verified on Server
+2025), so tests will restore and then start it, resuming in seconds.
+
+Known trade-offs: the guest signs in automatically and its autologon password sits in its own
+registry, which is acceptable for an isolated, disposable test machine; a build cancelled mid-way
+may leave the ISO mounted.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

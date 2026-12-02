@@ -301,6 +301,135 @@ impl CheckReport {
     }
 }
 
+pub const BUILD_SCRIPT: &str = include_str!("vm/build.ps1");
+const BUILD_FILE: &str = "Studio-VmBuild.ps1";
+/// The edition the VM is built from; volume-license media carries several.
+pub const EDITION: &str = "Windows 11 Enterprise";
+/// The line a VM script ends with: this prefix, then its result as JSON.
+pub const RESULT_PREFIX: &str = "YDS-RESULT ";
+
+/// `%ProgramData%\YardstickStudio\Worker`: where the elevated worker keeps the
+/// scripts it runs and the VM's credential. Locked to SYSTEM and Administrators
+/// by [`secure_dir`], so an unelevated process cannot swap a script between the
+/// worker writing it and running it.
+pub fn worker_dir() -> PathBuf {
+    default_folder().parent().map(Path::to_path_buf).unwrap_or_else(default_folder).join("Worker")
+}
+
+/// The guest administrator's credential (DPAPI, this user only), in `worker_dir`.
+pub fn credential_path(worker_dir: &Path, vm_name: &str) -> PathBuf {
+    worker_dir.join(format!("{vm_name}-credential.xml"))
+}
+
+/// The guest's computer name: the VM name cut to NetBIOS's 15 characters, without `_`.
+pub fn computer_name(vm_name: &str) -> String {
+    let name: String = vm_name.chars().map(|c| if c == '_' { '-' } else { c }).take(15).collect();
+    let name = name.trim_matches('-');
+    if name.is_empty() { "YDS-TEST".into() } else { name.to_string() }
+}
+
+/// Windows PowerShell 5.1, which the VM scripts use: its DISM and Hyper-V
+/// modules are the ones Windows ships.
+pub fn windows_powershell() -> PathBuf {
+    system32().join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+fn system32() -> PathBuf {
+    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32")
+}
+
+/// Builds the elevated command that builds the VM. Only the elevated worker
+/// calls this, with `dir` inside a [`secure_dir`]; the script and its input are
+/// written there. Refuses settings that cannot be used.
+pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Result<ProcessSpec> {
+    ensure_usable(settings, "build the test VM")?;
+    let media = settings.media.as_deref().unwrap_or(Path::new(""));
+    if !media.is_file() {
+        bail!("The Windows media '{}' was not found.", media.display());
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let script = dir.join(BUILD_FILE);
+    let input = dir.join("input.json");
+    std::fs::write(&script, BUILD_SCRIPT).with_context(|| format!("writing {}", script.display()))?;
+    let payload = serde_json::json!({
+        "name": settings.name,
+        "computerName": computer_name(&settings.name),
+        "media": media.to_string_lossy(),
+        "edition": EDITION,
+        "folder": settings.folder.to_string_lossy(),
+        "cpus": settings.cpus,
+        "memoryGb": settings.memory_gb,
+        "diskGb": settings.disk_gb,
+        "switchName": settings.switch_name,
+        "natPrefix": settings.nat_prefix.trim(),
+        "credentialPath": credential.to_string_lossy(),
+    });
+    std::fs::write(&input, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", input.display()))?;
+    Ok(ProcessSpec::new(format!("Build test VM {}", settings.name), windows_powershell(), dir)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script.to_string_lossy())
+        .args(["-InputPath"])
+        .arg(input.to_string_lossy())
+        .env("NO_COLOR", "1"))
+}
+
+/// Makes `dir` writable only by SYSTEM and Administrators, owned by
+/// Administrators, and replaces the permissions of anything already in it.
+/// Needs elevation.
+pub fn secure_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let icacls = system32().join("icacls.exe");
+    let path = dir.to_string_lossy().into_owned();
+    let steps: [&[&str]; 2] = [
+        // Take ownership first, so whoever made the folder cannot change it back.
+        &["/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"],
+        &["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"],
+    ];
+    for args in steps {
+        let spec = ProcessSpec::new("icacls", &icacls, dir).arg(path.clone()).args(args.iter().copied());
+        let out = crate::process::run_output(&spec)?;
+        if !out.success {
+            bail!("Could not lock {}: {}", dir.display(), format!("{}{}", out.stdout, out.stderr).trim());
+        }
+    }
+    Ok(())
+}
+
+/// What a build reported in its `YDS-RESULT` line.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BuildResult {
+    pub ok: bool,
+    pub vm_id: String,
+    pub checkpoint_unix: u64,
+    pub os_build: String,
+    pub edition: String,
+    /// The VM reached the internet through NAT.
+    pub online: bool,
+    pub activated: bool,
+    /// Why it failed.
+    pub message: String,
+}
+
+impl BuildResult {
+    /// The last `YDS-RESULT` line among a job's output lines, if any.
+    pub fn from_lines<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> Option<Self> {
+        lines.rev().find_map(|l| l.trim().strip_prefix(RESULT_PREFIX.trim_end()).and_then(|j| serde_json::from_str(j.trim()).ok()))
+    }
+
+    /// The record of the VM this build made.
+    pub fn state(&self, vm_name: &str) -> Option<VmState> {
+        (self.ok && !self.vm_id.is_empty()).then(|| VmState {
+            vm_name: vm_name.to_string(),
+            vm_id: self.vm_id.clone(),
+            checkpoint: CLEAN_CHECKPOINT.into(),
+            checkpoint_unix: self.checkpoint_unix,
+            os_build: self.os_build.clone(),
+            edition: self.edition.clone(),
+        })
+    }
+}
+
 /// Refuses an action on the VM when the settings cannot be used.
 pub fn ensure_usable(settings: &VmSettings, action: &str) -> Result<()> {
     if let Some(first) = settings.problems().into_iter().next() {
@@ -431,6 +560,81 @@ mod tests {
         assert!(!failed.passed());
         assert_eq!(failed.summary(), "No ISO.");
         assert!(!CheckReport::default().passed());
+    }
+
+    #[test]
+    fn computer_names_fit_netbios() {
+        assert_eq!(computer_name("YDS-Test"), "YDS-Test");
+        // Cut to 15, and never ending in a hyphen.
+        assert_eq!(computer_name("A_very_long_vm_name_indeed"), "A-very-long-vm");
+        assert_eq!(computer_name("Abcdefghijklmnopq"), "Abcdefghijklmno");
+        assert_eq!(computer_name("__"), "YDS-TEST");
+    }
+
+    #[test]
+    fn the_build_spec_refuses_unusable_settings_and_writes_its_input() {
+        let d = tempfile::tempdir().unwrap();
+        let credential = d.path().join("cred.xml");
+        // Unusable settings and a missing ISO are refused before anything is written.
+        let err = build_spec(&VmSettings::default(), &d.path().join("job"), &credential).unwrap_err();
+        assert!(err.to_string().starts_with("Cannot build the test VM"), "{err:#}");
+        let missing = VmSettings { media: Some(d.path().join("none.iso")), ..usable() };
+        assert!(build_spec(&missing, &d.path().join("job"), &credential).unwrap_err().to_string().contains("was not found"));
+        assert!(!d.path().join("job").exists());
+
+        let iso = d.path().join("win11.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let settings = VmSettings { media: Some(iso.clone()), name: "Lab_VM".into(), ..usable() };
+        let spec = build_spec(&settings, &d.path().join("job"), &credential).unwrap();
+        assert!(spec.program.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(spec.args.iter().any(|a| a.ends_with("Studio-VmBuild.ps1")));
+        assert_eq!(std::fs::read_to_string(d.path().join(r"job\Studio-VmBuild.ps1")).unwrap(), BUILD_SCRIPT);
+        let input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.path().join(r"job\input.json")).unwrap()).unwrap();
+        assert_eq!(input["name"], "Lab_VM");
+        assert_eq!(input["computerName"], "Lab-VM");
+        assert_eq!(input["edition"], EDITION);
+        assert_eq!(input["media"], iso.to_string_lossy().as_ref());
+        assert_eq!(input["credentialPath"], credential.to_string_lossy().as_ref());
+        assert_eq!((input["cpus"].as_u64(), input["diskGb"].as_u64()), (Some(4), Some(80)));
+    }
+
+    #[test]
+    fn build_results_are_read_from_the_last_result_line() {
+        let lines = [
+            "[10:00:00] Creating the VM",
+            r#"YDS-RESULT {"ok": false, "message": "an earlier attempt"}"#,
+            r#"YDS-RESULT {"ok":true,"vmId":"0b7e","checkpointUnix":1764633600,"osBuild":"26200.7171","edition":"Windows 11 Enterprise 25H2","online":true,"activated":false,"message":""}"#,
+            "",
+        ];
+        let r = BuildResult::from_lines(lines.iter().copied()).unwrap();
+        assert!(r.ok && r.online && !r.activated);
+        let state = r.state("YDS-Test").unwrap();
+        assert!(state.ready(&usable()));
+        assert_eq!((state.os_build.as_str(), state.edition.as_str()), ("26200.7171", "Windows 11 Enterprise 25H2"));
+        let failed = BuildResult::from_lines([r#"YDS-RESULT {"ok": false, "message": "No ISO"}"#].into_iter()).unwrap();
+        assert_eq!(failed.message, "No ISO");
+        assert_eq!(failed.state("YDS-Test"), None);
+        assert_eq!(BuildResult::from_lines(["no result", "YDS-RESULT not json"].into_iter()), None);
+    }
+
+    #[test]
+    fn the_worker_folder_is_under_program_data() {
+        assert!(worker_dir().ends_with(r"YardstickStudio\Worker"));
+        assert_eq!(credential_path(Path::new(r"C:\W"), "YDS-Test"), PathBuf::from(r"C:\W\YDS-Test-credential.xml"));
+    }
+
+    /// Needs elevation: taking ownership for Administrators is refused otherwise.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an elevated test run"]
+    fn secure_dir_leaves_only_system_and_administrators() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("w");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.txt"), "x").unwrap();
+        secure_dir(&dir).unwrap();
+        let out = crate::process::run_output(&ProcessSpec::new("icacls", "icacls.exe", d.path()).arg(dir.join("old.txt").to_string_lossy())).unwrap();
+        assert!(!out.stdout.contains("Users") && out.stdout.contains("SYSTEM"), "{}", out.stdout);
     }
 
     /// Runs the real script. It only reads, so it is safe on any machine; what
