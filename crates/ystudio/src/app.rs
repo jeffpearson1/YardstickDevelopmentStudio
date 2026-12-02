@@ -2389,6 +2389,8 @@ impl StudioApp {
 
     /// The sidebar, status bar, console and current page, filling `ui`.
     fn layout(&mut self, ui: &mut Ui) {
+        // Before any page reads the drop.
+        views::chat::take_dropped_files(self, &ui.ctx().clone());
         let base = theme::palette().base;
         egui::Panel::left("nav")
             .resizable(false)

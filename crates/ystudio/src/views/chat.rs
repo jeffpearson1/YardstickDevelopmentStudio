@@ -62,6 +62,23 @@ pub struct ChatState {
     /// Tabs the user closed, with how their conversation stood then. A closed
     /// tab stays hidden until something new happens in it.
     closed: HashMap<String, ClosedAt>,
+    /// Stepping through the conversation's own earlier messages with Up/Down.
+    recall: Option<Recall>,
+    /// The names of the files attached to the message being sent, for the
+    /// transcript line `send` adds.
+    sent_files: Option<Vec<String>>,
+}
+
+/// Where Up/Down has got to in a conversation's earlier messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Recall {
+    key: String,
+    /// 0 is the newest message.
+    index: usize,
+    /// What was in the box before the first Up, for Down to bring back.
+    draft: String,
+    /// What Up/Down put in the box; once the user edits it, the recall ends.
+    shown: String,
 }
 
 /// Who asked for a turn, for the line the transcript shows above it. The
@@ -523,8 +540,12 @@ fn send(app: &mut StudioApp, key: &str, recipe: Option<String>, task: AgentTask,
         let lines = app.agent.draft.evidence.lines().count();
         app.chat.threads[i].say(Role::Studio, format!("Attached evidence ({lines} lines)."), Detail::Evidence { label: "Evidence".into() });
     }
+    if let Some(files) = std::mem::take(&mut app.chat.sent_files) {
+        app.chat.threads[i].say(Role::Studio, format!("Attached {}.", files.join(", ")), Detail::None);
+    }
     save(app, i);
     app.agent.draft.clear_prompt();
+    app.chat.recall = None;
     let q = QueuedTurn { key: key.to_string(), task, tests };
     if can_start(app, key) {
         start_now(app, q);
@@ -1148,6 +1169,156 @@ fn working(app: &mut StudioApp, ui: &mut Ui, job: u64) {
     });
 }
 
+/// Adds files to the draft's attachments, skipping ones already there.
+fn add_attachments(app: &mut StudioApp, files: Vec<std::path::PathBuf>) {
+    for f in files {
+        if !app.agent.draft.attachments.contains(&f) {
+            app.agent.draft.attachments.push(f);
+        }
+    }
+    app.chat.focus_composer = true;
+}
+
+/// Files dropped on the window attach to the open conversation, unless the
+/// page in front takes dropped files itself (Recipe Builder's request lists,
+/// Icons' installers). Where a drop lands is not known on Windows.
+pub fn take_dropped_files(app: &mut StudioApp, ctx: &egui::Context) {
+    if !app.chat.open || app.chat.selected.is_none() || app.ws.is_none() || matches!(app.view, View::Batch | View::Icons) {
+        return;
+    }
+    let files: Vec<std::path::PathBuf> = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files))
+        .into_iter()
+        .map(|f| f.path().to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if !files.is_empty() {
+        add_attachments(app, files);
+    }
+}
+
+/// One chip per attached file, with a button to take it off.
+fn attachment_chips(app: &mut StudioApp, ui: &mut Ui) {
+    if app.agent.draft.attachments.is_empty() {
+        return;
+    }
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (n, f) in app.agent.draft.attachments.iter().enumerate() {
+            let name = f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let size = std::fs::metadata(f).map(|m| m.len()).ok();
+            let hover = match size {
+                Some(b) => format!("{} · {}", f.display(), human_size(b)),
+                None => format!("{} · cannot be read", f.display()),
+            };
+            let color = if size.is_some() { theme::grey() } else { theme::red() };
+            theme::badge(ui, format!("{}  {name}", theme::icon::ATTACH), color).on_hover_text(hover);
+            if ui.add(egui::Button::new(RichText::new(theme::icon::CLOSE).family(theme::icon_family()).small()).frame(false))
+                .on_hover_text(format!("Remove {name}"))
+                .clicked()
+            {
+                remove = Some(n);
+            }
+            ui.add_space(4.0);
+        }
+    });
+    if let Some(n) = remove {
+        app.agent.draft.attachments.remove(n);
+    }
+    ui.add_space(4.0);
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+        b if b >= 1024 => format!("{} KB", b / 1024),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// Copies the draft's attachments into the workspace and tells the agent to
+/// read them, as part of the message. `None` if they cannot be copied (the
+/// reason is shown, and nothing is sent). A review takes no message, so its
+/// attachments stay for the next one.
+fn with_attachments(app: &mut StudioApp, key: &str, task: AgentTask) -> Option<AgentTask> {
+    let files = app.agent.draft.attachments.clone();
+    if files.is_empty() || matches!(task, AgentTask::Review { .. } | AgentTask::Create { .. }) {
+        return Some(task);
+    }
+    let ws = app.ws.as_ref()?;
+    let copies = match chat::copy_attachments(&chat::attachments_dir(ws, key), &files) {
+        Ok(c) => c,
+        Err(e) => {
+            app.error(format!("Not sent: {e:#}"));
+            return None;
+        }
+    };
+    let note = chat::attachment_note(&copies);
+    app.chat.sent_files = Some(files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect());
+    app.agent.draft.attachments.clear();
+    Some(match task {
+        AgentTask::Fix { id, evidence, notes } => AgentTask::Fix { id, evidence, notes: format!("{notes}{note}") },
+        AgentTask::Update { id, notes } => AgentTask::Update { id, notes: format!("{notes}{note}") },
+        AgentTask::Freeform { prompt, recipe } => AgentTask::Freeform { prompt: format!("{prompt}{note}"), recipe },
+        other => other,
+    })
+}
+
+/// What the user has said in conversation `key`, newest first, each once.
+fn said(app: &StudioApp, key: &str) -> Vec<String> {
+    let Some(t) = app.chat.threads.iter().find(|t| t.key == key) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for m in t.messages.iter().rev().filter(|m| m.role == Role::User) {
+        let text = m.text.trim();
+        if !text.is_empty() && !out.iter().any(|o| o == text) {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+/// Up on the box's first line puts the conversation's previous message in it;
+/// Down on its last line goes back towards the newest, then to what was being
+/// written. Editing a recalled message keeps it and ends the stepping.
+fn recall(app: &mut StudioApp, ui: &mut Ui, id: egui::Id, key: &str) {
+    let text = app.agent.draft.freeform.clone();
+    if app.chat.recall.as_ref().is_some_and(|r| r.key != key || r.shown != text) {
+        app.chat.recall = None;
+    }
+    let state = egui::text_edit::TextEditState::load(ui.ctx(), id);
+    let caret = state.as_ref().and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
+    let first_line_end = text.find('\n').map_or(usize::MAX, |b| text[..b].chars().count());
+    let last_line_start = text.rfind('\n').map_or(0, |b| text[..=b].chars().count());
+    let on_first = caret.is_none_or(|c| c <= first_line_end);
+    let on_last = caret.is_none_or(|c| c >= last_line_start);
+    let history = said(app, key);
+    let at = app.chat.recall.as_ref().map(|r| r.index);
+    let next = if on_first && at.map_or(0, |i| i + 1) < history.len() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+        Some(at.map_or(0, |i| i + 1) as isize)
+    } else if on_last && at.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+        Some(at.unwrap_or(0) as isize - 1)
+    } else {
+        None
+    };
+    let Some(next) = next else { return };
+    let shown = if next < 0 {
+        let draft = app.chat.recall.take().map(|r| r.draft).unwrap_or_default();
+        app.agent.draft.freeform = draft.clone();
+        draft
+    } else {
+        let message = history[next as usize].clone();
+        let draft = app.chat.recall.as_ref().map_or_else(|| text.clone(), |r| r.draft.clone());
+        app.chat.recall = Some(Recall { key: key.to_string(), index: next as usize, draft, shown: message.clone() });
+        app.agent.draft.freeform = message.clone();
+        message
+    };
+    if let Some(mut state) = state {
+        let end = egui::text::CCursor::new(shown.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), id);
+    }
+}
+
 fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
     let i = index(app, key);
     let recipe = i.and_then(|i| app.chat.threads[i].recipe.clone()).or_else(|| (!key.starts_with("new-")).then(|| key.to_string()));
@@ -1179,9 +1350,13 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
         }
         ui.add_space(4.0);
     }
+    attachment_chips(app, ui);
     let id = egui::Id::unique(COMPOSER_ID);
     let focused = ui.memory(|m| m.has_focus(id));
     let enter = focused && ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    if focused {
+        recall(app, ui, id, key);
+    }
     let hint = if asked {
         "Answer the agent…".to_string()
     } else {
@@ -1193,12 +1368,13 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
     let enabled = app.writable() && app.ws_cache.has_skill;
     let edit = ui.add_enabled(enabled, egui::TextEdit::multiline(&mut app.agent.draft.freeform)
         .id(id).hint_text(hint).desired_rows(3).desired_width(ui.available_width()).lock_focus(true))
-        .on_hover_text("Enter sends; Shift+Enter starts a new line.");
+        .on_hover_text("Enter sends; Shift+Enter starts a new line. Up and Down step through what you have said in this conversation.");
     if std::mem::take(&mut app.chat.focus_composer) {
         edit.request_focus();
     }
     let text = app.agent.draft.freeform.trim().to_string();
     let has_evidence = !app.agent.draft.evidence.trim().is_empty();
+    let has_files = !app.agent.draft.attachments.is_empty();
     let mut chosen: Option<(AgentTask, String, bool)> = None;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -1227,7 +1403,7 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
                     stop(app, key);
                 }
             } else {
-                let can_send = enabled && (!text.is_empty() || has_evidence);
+                let can_send = enabled && (!text.is_empty() || has_evidence || has_files);
                 let send = theme::primary(ui, can_send, RichText::new(format!("{}  Send", theme::icon::SEND)));
                 if (send.clicked() || enter) && can_send {
                     chosen = Some(match &recipe {
@@ -1235,16 +1411,26 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
                             let shown = if text.is_empty() { "Fix this recipe.".to_string() } else { format!("Fix: {text}") };
                             (AgentTask::Fix { id: id.clone(), evidence: app.agent.draft.evidence.clone(), notes: text.clone() }, shown, true)
                         }
-                        _ => (AgentTask::Freeform { prompt: text.clone(), recipe: recipe.clone() }, text.clone(), false),
+                        _ => {
+                            let shown = if text.is_empty() { "Look at the attached files.".to_string() } else { text.clone() };
+                            (AgentTask::Freeform { prompt: shown.clone(), recipe: recipe.clone() }, shown, false)
+                        }
                     });
                 }
+            }
+            if ui.add_enabled(enabled, icon_button(theme::icon::ATTACH))
+                .on_hover_text("Attach files, such as a log. You can also drop them on this panel. The agent is given copies to read.")
+                .clicked()
+                && let Some(files) = rfd::FileDialog::new().set_title("Attach files for the agent").pick_files()
+            {
+                add_attachments(app, files);
             }
         });
     });
     if let Some((task, shown, tests)) = chosen {
         if working {
             app.error("The agent is still working on this recipe. Stop it, or wait for it to finish.");
-        } else {
+        } else if let Some(task) = with_attachments(app, key, task) {
             super::agent::remember(app, &task);
             send(app, key, recipe.clone(), task, shown, tests);
             app.save_settings();
@@ -1258,6 +1444,132 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
 mod tests {
     use super::*;
     use crate::workflow::tests::fake_app;
+
+    /// Runs frames of `app`, the composer focused, pressing `keys` one per frame.
+    fn press(app: &mut StudioApp, keys: &[egui::Key]) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
+        app.chat.focus_composer = true;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: screen, events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.frame(ui)).textures_delta.clear();
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        for key in keys {
+            frame(vec![egui::Event::Key { key: *key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    fn conversation(app: &mut StudioApp, said: &[&str]) {
+        sync(app);
+        let mut t = Thread::for_recipe("app");
+        for s in said {
+            t.say(Role::User, *s, Detail::default());
+            t.say(Role::Agent, "ok", Detail::default());
+        }
+        app.chat.threads.push(t);
+        app.chat.selected = Some("app".into());
+        app.chat.open = true;
+        app.ws_cache.has_skill = true;
+    }
+
+    #[test]
+    fn up_and_down_step_through_what_was_said_in_this_conversation() {
+        use egui::Key::{ArrowDown, ArrowUp};
+        let (_dir, mut app) = fake_app();
+        conversation(&mut app, &["first", "second", "first"]);
+        // Another conversation's messages are not offered.
+        let mut other = Thread::for_recipe("other");
+        other.say(Role::User, "elsewhere", Detail::default());
+        app.chat.threads.push(other);
+        app.agent.focus("app");
+        app.agent.draft.freeform = "half written".into();
+
+        press(&mut app, &[ArrowUp]);
+        assert_eq!(app.agent.draft.freeform, "first", "the newest first");
+        press(&mut app, &[ArrowUp]);
+        assert_eq!(app.agent.draft.freeform, "second", "each once");
+        press(&mut app, &[ArrowUp]);
+        assert_eq!(app.agent.draft.freeform, "second", "the oldest is the end");
+        press(&mut app, &[ArrowDown]);
+        assert_eq!(app.agent.draft.freeform, "first");
+        press(&mut app, &[ArrowDown]);
+        assert_eq!(app.agent.draft.freeform, "half written", "back to the draft");
+        press(&mut app, &[ArrowDown]);
+        assert_eq!(app.agent.draft.freeform, "half written");
+
+        // An edited recall stays, and Down no longer replaces it.
+        press(&mut app, &[ArrowUp]);
+        app.agent.draft.freeform = "first, but more".into();
+        press(&mut app, &[ArrowDown]);
+        assert_eq!(app.agent.draft.freeform, "first, but more");
+    }
+
+    #[test]
+    fn attached_files_are_copied_and_named_in_the_message() {
+        let (dir, mut app) = fake_app();
+        conversation(&mut app, &[]);
+        app.agent.focus("app");
+        let log = dir.path().join("install.log");
+        std::fs::write(&log, "1603").unwrap();
+        add_attachments(&mut app, vec![log.clone(), log.clone()]);
+        assert_eq!(app.agent.draft.attachments, std::slice::from_ref(&log), "once each");
+        crate::workflow::tests::render(&mut app, "chat-attachments", 1400, 900);
+
+        // A review takes no message: the files wait for the next one.
+        let review = with_attachments(&mut app, "app", AgentTask::Review { id: "app".into() }).unwrap();
+        assert_eq!(review, AgentTask::Review { id: "app".into() });
+        assert_eq!(app.agent.draft.attachments.len(), 1);
+
+        let task = with_attachments(&mut app, "app", AgentTask::Freeform { prompt: "Why?".into(), recipe: Some("app".into()) }).unwrap();
+        let AgentTask::Freeform { prompt, .. } = task else { panic!() };
+        assert!(prompt.starts_with("Why?\n\nThe user attached these files"), "{prompt}");
+        let copy = prompt.lines().last().unwrap().trim_start_matches("- ");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "1603");
+        assert!(app.agent.draft.attachments.is_empty());
+        assert_eq!(app.chat.sent_files.as_deref(), Some(&["install.log".to_string()][..]));
+
+        // A file that went missing stops the message, and keeps the draft.
+        add_attachments(&mut app, vec![dir.path().join("gone.log")]);
+        assert!(with_attachments(&mut app, "app", AgentTask::Fix { id: "app".into(), evidence: String::new(), notes: String::new() }).is_none());
+        assert_eq!(app.agent.draft.attachments.len(), 1);
+    }
+
+    /// A file as the window system hands it over.
+    #[derive(Debug)]
+    struct TestFile(std::path::PathBuf);
+
+    impl egui::DroppedFile for TestFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn dropped_files_attach_unless_the_page_takes_them() {
+        let (dir, mut app) = fake_app();
+        conversation(&mut app, &[]);
+        app.agent.focus("app");
+        let log = dir.path().join("a.log");
+        std::fs::write(&log, "x").unwrap();
+        let ctx = egui::Context::default();
+        let drop = |app: &mut StudioApp| {
+            let input = egui::RawInput { dropped_files: vec![std::sync::Arc::new(TestFile(log.clone()))], ..Default::default() };
+            ctx.run_ui(input, |ui| take_dropped_files(app, ui.ctx())).textures_delta.clear();
+        };
+        app.view = View::Batch;
+        drop(&mut app);
+        assert!(app.agent.draft.attachments.is_empty(), "Recipe Builder's list opens request lists");
+        app.view = View::TestBench;
+        drop(&mut app);
+        assert_eq!(app.agent.draft.attachments, std::slice::from_ref(&log));
+    }
 
     #[test]
     fn a_closed_tab_stays_hidden_until_something_new_happens() {

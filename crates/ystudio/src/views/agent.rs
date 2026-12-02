@@ -18,6 +18,9 @@ pub struct Draft {
     pub freeform: String,
     /// Failure evidence attached for a Fix (harness output, a log excerpt).
     pub evidence: String,
+    /// Files the user attached (logs, screenshots), as they were picked. They
+    /// are copied into the workspace when the message is sent.
+    pub attachments: Vec<std::path::PathBuf>,
 }
 
 impl Draft {
