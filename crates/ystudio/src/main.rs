@@ -3,6 +3,7 @@
 mod app;
 mod elevation;
 mod highlight;
+mod markdown;
 mod plugins;
 mod soft;
 mod theme;

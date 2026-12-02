@@ -1,0 +1,88 @@
+%YAML 1.2
+---
+# A small PowerShell grammar for colouring code in the Studio's Markdown
+# (syntect ships none). It covers what recipes and agent replies use:
+# comments, strings and here-strings, variables, keywords, operators,
+# cmdlets, parameters, type literals and numbers.
+name: PowerShell
+file_extensions: [ps1, psm1, psd1, powershell, pwsh, posh, ps]
+scope: source.powershell
+
+contexts:
+  main:
+    - match: '<#'
+      scope: punctuation.definition.comment.begin.powershell
+      push: block_comment
+    - match: '#.*$\n?'
+      scope: comment.line.number-sign.powershell
+    - match: '@"\s*$\n?'
+      scope: punctuation.definition.string.begin.powershell
+      push: here_double
+    - match: "@'\\s*$\\n?"
+      scope: punctuation.definition.string.begin.powershell
+      push: here_single
+    - match: '"'
+      scope: punctuation.definition.string.begin.powershell
+      push: double_string
+    - match: "'"
+      scope: punctuation.definition.string.begin.powershell
+      push: single_string
+    - include: variables
+    - match: '(?i)\b(begin|break|catch|class|continue|data|default|do|dynamicparam|else|elseif|end|enum|exit|filter|finally|for|foreach|function|if|in|param|process|return|switch|throw|trap|try|until|using|while)\b'
+      scope: keyword.control.powershell
+    - match: '(?i)(?<![\w-])-(eq|ne|gt|ge|lt|le|ieq|ine|ceq|cne|like|notlike|ilike|clike|match|notmatch|imatch|cmatch|contains|notcontains|in|notin|replace|ireplace|creplace|split|join|and|or|not|xor|is|isnot|as|band|bor|bxor|bnot|shl|shr|f)\b'
+      scope: keyword.operator.word.powershell
+    - match: '\b[A-Za-z]+-[A-Za-z][\w]*\b'
+      scope: support.function.powershell
+    - match: '(?<![\w-])-[A-Za-z][\w]*:?'
+      scope: variable.parameter.powershell
+    - match: '\[[A-Za-z_][\w.]*(?:\[\])?\]'
+      scope: storage.type.powershell
+    - match: '(?i)\b0x[0-9a-f]+\b|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:kb|mb|gb|tb|pb)?\b'
+      scope: constant.numeric.powershell
+
+  variables:
+    - match: '(?i)\$(true|false|null)\b'
+      scope: constant.language.powershell
+    - match: '\$\{[^}]*\}'
+      scope: variable.other.readwrite.powershell
+    - match: '(?i)\$(?:global|local|script|private|env|using|variable):[\w]+'
+      scope: variable.other.readwrite.powershell
+    - match: '\$(?:[A-Za-z_][\w]*|[$?^_])'
+      scope: variable.other.readwrite.powershell
+
+  block_comment:
+    - meta_scope: comment.block.powershell
+    - match: '#>'
+      scope: punctuation.definition.comment.end.powershell
+      pop: true
+
+  double_string:
+    - meta_scope: string.quoted.double.powershell
+    - match: '`.'
+      scope: constant.character.escape.powershell
+    - match: '""'
+      scope: constant.character.escape.powershell
+    - match: '"'
+      scope: punctuation.definition.string.end.powershell
+      pop: true
+
+  single_string:
+    - meta_scope: string.quoted.single.powershell
+    - match: "''"
+      scope: constant.character.escape.powershell
+    - match: "'"
+      scope: punctuation.definition.string.end.powershell
+      pop: true
+
+  here_double:
+    - meta_scope: string.quoted.double.heredoc.powershell
+    - match: '^"@'
+      scope: punctuation.definition.string.end.powershell
+      pop: true
+
+  here_single:
+    - meta_scope: string.quoted.single.heredoc.powershell
+    - match: "^'@"
+      scope: punctuation.definition.string.end.powershell
+      pop: true

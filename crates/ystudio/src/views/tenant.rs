@@ -416,7 +416,7 @@ fn run_readiness(app: &StudioApp) -> Result<(), String> {
 }
 
 /// The Tenant card on a recipe's Test tab. Outside the chained checks on purpose.
-pub fn bench_card(app: &mut StudioApp, ui: &mut Ui, id: &str) {
+pub fn bench_card(app: &mut StudioApp, ui: &mut Ui) {
     if !app.settings.tenant.enabled {
         return;
     }
@@ -425,7 +425,8 @@ pub fn bench_card(app: &mut StudioApp, ui: &mut Ui, id: &str) {
     let mut open = false;
     let mut stop = false;
     // A row of the Test tab's checklist, set apart by a rule: optional, and
-    // never part of Run all checks.
+    // never part of Run all checks. Its result is the badge in the recipe's
+    // header; the column is too narrow to repeat it beside the button.
     ui.separator();
     ui.horizontal(|ui| {
         ui.set_min_height(30.0);
@@ -434,7 +435,6 @@ pub fn bench_card(app: &mut StudioApp, ui: &mut Ui, id: &str) {
             "Uploads this recipe to your Intune tenant as a test app through a real Yardstick run. \
              It is never part of Run all checks, and Publish does not need it.",
         );
-        status_badge(app, ui, id);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if active {
                 stop = ui.button("\u{E71A}  Stop").on_hover_text("Cancelling mid-upload can leave a partly uploaded app in Intune.").clicked();
