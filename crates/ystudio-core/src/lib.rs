@@ -15,6 +15,7 @@ pub mod icons;
 pub mod intake;
 pub mod lint;
 pub mod overrides;
+pub mod site_overrides;
 pub mod plugin;
 pub mod prereqs;
 pub mod process;
