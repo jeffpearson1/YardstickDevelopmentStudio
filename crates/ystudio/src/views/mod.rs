@@ -150,10 +150,18 @@ pub fn recipe_header(app: &mut StudioApp, ui: &mut Ui) {
         tenant::status_badge(app, ui, &id);
         let r = app.recipe.as_ref().unwrap();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::primary(ui, r.dirty() && !r.read_only, "\u{E74E}  Save  (Ctrl+S)").clicked() {
+            let blocked = matches!(r.conflict, Some(crate::app::DiskConflict::Changed { .. }));
+            let saved = theme::primary(ui, r.dirty() && !r.read_only && !blocked, "\u{E74E}  Save  (Ctrl+S)");
+            if blocked {
+                saved.on_disabled_hover_text("The file changed on disk. Choose Reload from disk or Keep my edits first.");
+            } else if saved.clicked() {
                 save = true;
             }
-            if ui.add_enabled(r.dirty(), egui::Button::new("\u{E7A7}  Revert")).clicked() {
+            let can_revert = (r.dirty() || r.conflict.is_some()) && r.path.is_file();
+            if ui.add_enabled(can_revert, egui::Button::new("\u{E7A7}  Revert"))
+                .on_hover_text("Reload the file from disk, discarding unsaved edits.")
+                .clicked()
+            {
                 revert = true;
             }
             if ui.button("\u{E838}").on_hover_text(format!("Open {} in VS Code / the default editor", r.path.display())).clicked() {
@@ -169,6 +177,7 @@ pub fn recipe_header(app: &mut StudioApp, ui: &mut Ui) {
             }
         }
     });
+    conflict_bar(app, ui);
     ui.separator();
     if rename {
         open_rename(app);
@@ -176,13 +185,102 @@ pub fn recipe_header(app: &mut StudioApp, ui: &mut Ui) {
     if save {
         app.save_recipe();
     }
-    if revert && let Some(r) = &mut app.recipe {
-        r.text = r.saved.clone();
-        r.changed();
+    if revert {
+        app.reload_from_disk();
     }
     if let Some(view) = goto {
         open_recipe_tab(app, view);
     }
+}
+
+/// What to do about the open recipe's file changing or going away on disk
+/// while it has unsaved edits (a pull, a cancelled pull request, another
+/// editor, the agent).
+fn conflict_bar(app: &mut StudioApp, ui: &mut Ui) {
+    let Some(r) = &app.recipe else { return };
+    let Some(conflict) = r.conflict.clone() else { return };
+    let file = r.path.file_name().map_or_else(|| r.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let diff_id = egui::Id::unique("recipe-disk-diff").with(r.path.clone());
+    let mut action = None;
+    theme::banner(ui, theme::amber(), |ui| {
+        ui.horizontal_wrapped(|ui| match &conflict {
+            crate::app::DiskConflict::Changed { disk } => {
+                let (removed, added) = ystudio_core::textdiff::counts(&ystudio_core::textdiff::lines(&r.text, disk));
+                let lines = |n: usize| if n == 1 { "1 line".to_string() } else { format!("{n} lines") };
+                ui.label(format!("{file} changed on disk while you have unsaved edits: {} only in yours, {} only on disk.", lines(removed), lines(added)));
+                if ui.button("Reload from disk").on_hover_text("Use the file as it is on disk. Your unsaved edits are lost.").clicked() {
+                    action = Some("reload");
+                }
+                if ui.button("Keep my edits").on_hover_text("Keep editing your copy. Saving writes it over the file on disk.").clicked() {
+                    action = Some("keep");
+                }
+                if ui.button("Compare").on_hover_text("Show how the file on disk differs from yours.").clicked() {
+                    action = Some("compare");
+                }
+            }
+            crate::app::DiskConflict::Deleted => {
+                ui.label(format!("{file} was deleted or moved on disk."));
+                if ui.button("Close it").on_hover_text("Close the recipe. Unsaved edits are lost.").clicked() {
+                    action = Some("close");
+                }
+                if !r.read_only && ui.button("Save it again").on_hover_text("Write your copy back to the same place.").clicked() {
+                    action = Some("save");
+                }
+            }
+        });
+    });
+    match action {
+        Some("reload") => app.reload_from_disk(),
+        Some("keep") => app.keep_my_edits(),
+        Some("compare") => {
+            ui.data_mut(|d| d.insert_temp(diff_id, true));
+        }
+        Some("close") => {
+            app.recipe = None;
+            return;
+        }
+        Some("save") => {
+            app.save_recipe();
+        }
+        _ => {}
+    }
+    disk_diff_window(app, ui, diff_id);
+}
+
+/// The open recipe against its file on disk, line by line.
+fn disk_diff_window(app: &StudioApp, ui: &mut Ui, id: egui::Id) {
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let Some(r) = &app.recipe else { return };
+    let Some(crate::app::DiskConflict::Changed { disk }) = &r.conflict else { return };
+    if !open {
+        return;
+    }
+    let p = theme::palette();
+    egui::Window::new(format!("{} on disk", r.id))
+        .id(id.with("window"))
+        .open(&mut open)
+        .default_size([720.0, 520.0])
+        .collapsible(false)
+        .show(ui.ctx(), |ui| {
+            ui.label(RichText::new("Lines starting with \u{2212} are only in yours; lines starting with + are only on disk.").small().weak());
+            ui.add_space(4.0);
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                let font = egui::FontId::monospace(12.5);
+                for line in ystudio_core::textdiff::lines(&r.text, disk) {
+                    let (mark, text, color, fill) = match line {
+                        ystudio_core::textdiff::Line::Same(t) => (" ", t, p.text_secondary, None),
+                        ystudio_core::textdiff::Line::Removed(t) => ("\u{2212}", t, p.text, Some(theme::signal_bg(theme::red()))),
+                        ystudio_core::textdiff::Line::Added(t) => ("+", t, p.text, Some(theme::signal_bg(theme::green()))),
+                    };
+                    let frame = egui::Frame::new().fill(fill.unwrap_or(egui::Color32::TRANSPARENT)).inner_margin(egui::Margin::symmetric(4, 0));
+                    frame.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(format!("{mark} {text}")).font(font.clone()).color(color));
+                    });
+                }
+            });
+        });
+    ui.data_mut(|d| d.insert_temp(id, open));
 }
 
 /// The Rename dialog's state for the open recipe.
@@ -494,6 +592,126 @@ mod tests {
     use super::*;
     use crate::workflow::tests::{fake_app, render};
     use ystudio_core::intake::{Batch, BatchItem};
+
+    /// The development recipe `app`, open in the editor.
+    fn open_app() -> (tempfile::TempDir, crate::app::StudioApp, std::path::PathBuf) {
+        let (dir, mut app) = fake_app();
+        app.refresh_recipes();
+        let path = dir.path().join(r"Recipes\Development\app.yaml");
+        app.open_recipe(&path);
+        app.view = View::Designer;
+        (dir, app, path)
+    }
+
+    #[test]
+    fn a_recipe_without_edits_follows_its_file() {
+        let (_dir, mut app, path) = open_app();
+        let before = app.recipe.as_ref().unwrap().text.clone();
+        std::fs::write(&path, format!("{before}# changed by git\n")).unwrap();
+        app.check_recipe_on_disk(true);
+        let r = app.recipe.as_ref().unwrap();
+        assert!(r.text.ends_with("# changed by git\n"));
+        assert!(!r.dirty() && r.conflict.is_none());
+        assert_eq!(app.view, View::Designer, "the page stays");
+
+        // A touch that changes nothing is not a reload.
+        let rev = app.recipe.as_ref().unwrap().rev;
+        std::fs::write(&path, app.recipe.as_ref().unwrap().text.clone()).unwrap();
+        app.check_recipe_on_disk(true);
+        assert_eq!(app.recipe.as_ref().unwrap().rev, rev);
+    }
+
+    #[test]
+    fn unsaved_edits_and_a_change_on_disk_are_resolved_by_the_user() {
+        let (_dir, mut app, path) = open_app();
+        let original = app.recipe.as_ref().unwrap().text.clone();
+        let mine = format!("{original}# mine\n");
+        let theirs = format!("{original}# theirs\n");
+        {
+            let r = app.recipe.as_mut().unwrap();
+            r.text.clone_from(&mine);
+            r.changed();
+        }
+        std::fs::write(&path, &theirs).unwrap();
+        app.check_recipe_on_disk(true);
+        assert_eq!(app.recipe.as_ref().unwrap().conflict, Some(crate::app::DiskConflict::Changed { disk: theirs.clone() }));
+        assert_eq!(app.recipe.as_ref().unwrap().text, mine, "nothing of yours is lost");
+
+        // Saving now would overwrite their change unseen.
+        assert!(!app.save_recipe());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        render(&mut app, "recipe-disk-conflict", 1400, 900);
+        let id = egui::Id::unique("recipe-disk-diff").with(path.clone());
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(id, true));
+        render_with(&ctx, &mut app, "recipe-disk-compare");
+
+        // Keep my edits: still unsaved, and Save then writes them.
+        app.keep_my_edits();
+        let r = app.recipe.as_ref().unwrap();
+        assert!(r.conflict.is_none() && r.dirty());
+        assert!(app.save_recipe());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+
+        // Or Reload from disk (Revert reads the file too).
+        std::fs::write(&path, &theirs).unwrap();
+        {
+            let r = app.recipe.as_mut().unwrap();
+            r.text = format!("{original}# again\n");
+            r.changed();
+        }
+        app.check_recipe_on_disk(true);
+        assert!(app.recipe.as_ref().unwrap().conflict.is_some());
+        app.reload_from_disk();
+        let r = app.recipe.as_ref().unwrap();
+        assert_eq!(r.text, theirs);
+        assert!(!r.dirty() && r.conflict.is_none());
+
+        // If the file ends up holding your text, there is nothing to resolve.
+        {
+            let r = app.recipe.as_mut().unwrap();
+            r.text.clone_from(&mine);
+            r.changed();
+        }
+        std::fs::write(&path, &mine).unwrap();
+        app.check_recipe_on_disk(true);
+        let r = app.recipe.as_ref().unwrap();
+        assert!(!r.dirty() && r.conflict.is_none());
+    }
+
+    #[test]
+    fn a_deleted_recipe_file_is_closed_or_saved_again() {
+        let (_dir, mut app, path) = open_app();
+        let text = app.recipe.as_ref().unwrap().text.clone();
+        std::fs::remove_file(&path).unwrap();
+        app.check_recipe_on_disk(true);
+        assert_eq!(app.recipe.as_ref().unwrap().conflict, Some(crate::app::DiskConflict::Deleted));
+        render(&mut app, "recipe-disk-deleted", 1400, 900);
+        assert!(app.save_recipe(), "Save it again");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(app.recipe.as_ref().unwrap().conflict.is_none());
+    }
+
+    /// [`render`] on a context the test has prepared (open windows, memory).
+    fn render_with(ctx: &egui::Context, app: &mut crate::app::StudioApp, name: &str) {
+        crate::theme::install_fonts(ctx);
+        crate::theme::apply(ctx, true);
+        let mut renderer = crate::soft::SoftRenderer::new();
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                time: Some(f64::from(frame) * 0.5),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame(ui));
+            renderer.set_textures(&output.textures_delta);
+            let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            renderer.paint(1400, 900, output.pixels_per_point, ctx.global_style().visuals.panel_fill, &primitives);
+            renderer.free_textures(&output.textures_delta);
+            output.textures_delta.clear();
+        }
+        crate::workflow::tests::save_screenshot(&renderer, name, 1400, 900);
+    }
 
     #[test]
     fn renaming_the_open_recipe_moves_its_file_icon_and_references() {

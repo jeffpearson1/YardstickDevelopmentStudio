@@ -1408,6 +1408,11 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
             renderer.free_textures(&output.textures_delta);
             output.textures_delta.clear();
         }
+        save_screenshot(&renderer, name, width, height);
+    }
+
+    /// Writes what `renderer` painted to `YSTUDIO_TEST_SCREENSHOT_DIR`, when set.
+    pub(crate) fn save_screenshot(renderer: &crate::soft::SoftRenderer, name: &str, width: u32, height: u32) {
         assert_eq!(renderer.pixels().len(), (width * height) as usize);
         if let Some(dir) = std::env::var_os("YSTUDIO_TEST_SCREENSHOT_DIR") {
             let dir = PathBuf::from(dir);

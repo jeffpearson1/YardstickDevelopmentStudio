@@ -518,12 +518,93 @@ fn clip(s: &str, max: usize) -> String {
     out
 }
 
+// ---- attachments ------------------------------------------------------------
+
+/// The largest file the chat attaches; a bigger log is better trimmed first.
+pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Where a conversation's attachments are copied: inside the workspace, so
+/// the agent (which works in it) can read them, and out of git.
+pub fn attachments_dir(ws: &Workspace, key: &str) -> PathBuf {
+    let safe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    ws.layout.harness_artifacts.join("_studio").join("attachments").join(safe)
+}
+
+/// Copies `files` into `dir` under names that do not collide (a time stamp in
+/// front), and returns the copies' paths. Refuses folders and files over
+/// [`MAX_ATTACHMENT_BYTES`] before copying anything.
+pub fn copy_attachments(dir: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    for f in files {
+        let meta = std::fs::metadata(f).with_context(|| format!("{} cannot be read", f.display()))?;
+        if meta.is_dir() {
+            anyhow::bail!("{} is a folder. Attach the files in it instead.", f.display());
+        }
+        if meta.len() > MAX_ATTACHMENT_BYTES {
+            anyhow::bail!("{} is {} MB, over the {} MB the chat attaches. Attach the part that matters.", f.display(), meta.len() / (1024 * 1024), MAX_ATTACHMENT_BYTES / (1024 * 1024));
+        }
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let stamp = now();
+    let mut out = Vec::new();
+    for f in files {
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
+        let mut dest = dir.join(format!("{stamp}-{name}"));
+        let mut n = 2;
+        while dest.exists() || out.contains(&dest) {
+            dest = dir.join(format!("{stamp}-{n}-{name}"));
+            n += 1;
+        }
+        std::fs::copy(f, &dest).with_context(|| format!("copying {} to {}", f.display(), dest.display()))?;
+        out.push(dest);
+    }
+    Ok(out)
+}
+
+/// The lines added to a message so the agent reads the attached files.
+pub fn attachment_note(copies: &[PathBuf]) -> String {
+    if copies.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = copies.iter().map(|p| format!("- {}", p.display())).collect();
+    format!("\n\nThe user attached these files. Read them before you answer:\n{}", list.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn out(lines: &[(Stream, &str)]) -> Vec<LogLine> {
         lines.iter().map(|(s, t)| LogLine { stream: *s, text: t.to_string() }).collect()
+    }
+
+    #[test]
+    fn attachments_are_copied_into_the_workspace_and_named_for_the_agent() {
+        let (dir, ws) = workspace();
+        let src = tempfile::tempdir().unwrap();
+        let log = src.path().join("install.log");
+        std::fs::write(&log, "exit code 1603").unwrap();
+        let target = attachments_dir(&ws, "new-ab/c");
+        assert!(target.starts_with(dir.path()), "inside the workspace, where the agent works");
+        assert!(target.ends_with(r"attachments\new-ab_c"));
+
+        // The same file twice gets two names.
+        let copies = copy_attachments(&target, &[log.clone(), log.clone()]).unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_ne!(copies[0], copies[1]);
+        for c in &copies {
+            assert_eq!(std::fs::read_to_string(c).unwrap(), "exit code 1603");
+            assert!(c.file_name().unwrap().to_string_lossy().ends_with("install.log"));
+        }
+        let note = attachment_note(&copies);
+        assert!(note.starts_with("\n\nThe user attached these files"));
+        assert!(note.contains(&copies[1].display().to_string()));
+        assert_eq!(attachment_note(&[]), "");
+
+        // A folder, or a missing file, copies nothing.
+        let err = copy_attachments(&target, &[log.clone(), src.path().to_path_buf()]).unwrap_err().to_string();
+        assert!(err.contains("is a folder"), "{err}");
+        assert!(copy_attachments(&target, &[src.path().join("gone.log")]).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 2);
     }
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
