@@ -14,8 +14,9 @@
 //! 4. the developer's overrides for this recipe;
 //! 5. whatever the caller forces (a tenant run's test name, groups and switches).
 //!
-//! The developer's overrides live only in the Studio's settings; nothing here
-//! writes to a Yardstick folder.
+//! The developer's overrides live in the Studio's settings; nothing here
+//! writes to a Yardstick folder; [`crate::site_overrides`] can copy them into
+//! the site file when asked.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,11 @@ pub struct StudioOverrides {
     pub all_recipes: String,
     /// Per recipe, by lower-case recipe id.
     pub per_recipe: BTreeMap<String, String>,
+    /// Also write `all_recipes` into the workspace's `Local\recipeOverrides.yaml`
+    /// for every development recipe (see [`crate::site_overrides`]).
+    pub site_all_recipes: bool,
+    /// Lower-case ids of the recipes whose own overrides are also written there.
+    pub site_recipes: std::collections::BTreeSet<String>,
 }
 
 impl StudioOverrides {

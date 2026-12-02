@@ -394,7 +394,7 @@ pub fn publish_lines(app: &StudioApp, ids: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn running(app: &StudioApp) -> bool {
+pub(crate) fn running(app: &StudioApp) -> bool {
     app.tenant_ui.job.and_then(|j| app.job(j)).is_some_and(|j| j.proc.is_running())
 }
 
