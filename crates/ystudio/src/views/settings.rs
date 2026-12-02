@@ -127,6 +127,8 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
         ui.add_space(theme::CARD_GAP);
         super::tenant::card(app, ui);
         ui.add_space(theme::CARD_GAP);
+        super::overrides::card(app, ui);
+        ui.add_space(theme::CARD_GAP);
         tools_card(app, ui);
         ui.add_space(theme::CARD_GAP);
         if !plugin_focused {

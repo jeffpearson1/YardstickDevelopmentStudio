@@ -66,6 +66,9 @@ pub struct Settings {
     pub agent_prompt_history: Vec<PromptRecord>,
     /// The optional "run on my tenant" validation (see `tenant`). Off by default.
     pub tenant: TenantSettings,
+    /// The developer's own recipe overrides, for every recipe and per recipe
+    /// (see `overrides`). Applied to tenant runs; never written to a Yardstick folder.
+    pub overrides: crate::overrides::StudioOverrides,
 }
 
 /// What happens to the app a tenant validation run creates.
@@ -230,6 +233,7 @@ impl Default for Settings {
             plugins: BTreeMap::new(),
             agent_prompt_history: Vec::new(),
             tenant: TenantSettings::default(),
+            overrides: crate::overrides::StudioOverrides::default(),
         }
     }
 }
