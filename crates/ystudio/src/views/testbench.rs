@@ -116,7 +116,7 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
                 });
             }
             ui.add_space(8.0);
-            super::tenant::bench_card(app, ui, &id);
+            super::tenant::bench_card(app, ui);
             super::overrides::recipe_section(app, ui, &id);
         });
     });
