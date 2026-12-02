@@ -58,6 +58,8 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
             app.refresh_runs();
             app.refresh_git_status();
             app.refresh_remote(false);
+            // The open recipe follows its file too.
+            app.reload_clean_recipe();
         }
     });
     if app.library.adding_to_builder {
