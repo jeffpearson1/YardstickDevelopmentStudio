@@ -6,17 +6,17 @@ use eframe::egui::cache::{ComputerMut, FrameCache};
 use eframe::egui::{self, Color32, FontId, Galley, TextFormat, Ui, text::LayoutJob};
 use regex::Regex;
 
-struct Palette {
-    text: Color32,
-    key: Color32,
-    comment: Color32,
-    variable: Color32,
-    placeholder: Color32,
-    string: Color32,
-    keyword: Color32,
+pub(crate) struct Palette {
+    pub text: Color32,
+    pub key: Color32,
+    pub comment: Color32,
+    pub variable: Color32,
+    pub placeholder: Color32,
+    pub string: Color32,
+    pub keyword: Color32,
 }
 
-fn palette(dark: bool) -> Palette {
+pub(crate) fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             text: Color32::from_rgb(212, 212, 212),

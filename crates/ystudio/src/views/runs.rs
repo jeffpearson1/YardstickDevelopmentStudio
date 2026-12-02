@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText, Ui};
-use egui_commonmark::CommonMarkViewer;
 use ystudio_core::results::{self, RecipeResult};
 
 use crate::app::{StudioApp, View};
@@ -321,7 +320,7 @@ fn recipe_history(app: &mut StudioApp, ui: &mut Ui) {
         }
         Tab::Summary => match run.summary_md() {
             Some(md) => {
-                CommonMarkViewer::new().show(ui, &mut app.md_cache, &md);
+                crate::markdown::show(ui, &mut app.md_cache, crate::markdown::viewer(), &md);
             }
             None => {
                 ui.weak("No summary.md in this run.");

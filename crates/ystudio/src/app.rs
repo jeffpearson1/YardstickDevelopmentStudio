@@ -463,7 +463,7 @@ impl StudioApp {
             ws: Some(ws), ws_error: None, view: View::Batch, recipes: Vec::new(),
             ws_cache: WsCache::default(), recipe: None, jobs: Vec::new(), next_job: 1,
             console_job: None, console_open: false, waker: Arc::new(|| {}),
-            status: Status::default(), pending: None, md_cache: CommonMarkCache::default(),
+            status: Status::default(), pending: None, md_cache: crate::markdown::cache(),
             verdicts: BTreeMap::new(), ledger: Ledger::default(), completion: BTreeMap::new(),
             usage: Vec::new(), usage_by_job: HashMap::new(), usage_log: std::env::temp_dir().join(format!("ystudio-test-usage-{}.jsonl", std::process::id())),
             runs: Vec::new(), perf: Perf::default(), git_status: None, git_check: None, ws_scan: None, branch_menu: Default::default(),
@@ -518,7 +518,7 @@ impl StudioApp {
             waker,
             status: Status::default(),
             pending: None,
-            md_cache: CommonMarkCache::default(),
+            md_cache: crate::markdown::cache(),
             verdicts: BTreeMap::new(),
             usage: ystudio_core::usage::UsageLog::at(ystudio_core::usage::UsageLog::default_path()).load(),
             usage_by_job: HashMap::new(),
@@ -2209,6 +2209,7 @@ impl StudioApp {
     pub fn frame(&mut self, ui: &mut Ui) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
+        theme::align_inline_code(&ctx);
         self.poll_jobs();
         views::update::poll(self);
         views::plugins::poll(self);

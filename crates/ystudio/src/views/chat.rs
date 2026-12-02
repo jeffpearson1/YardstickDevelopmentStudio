@@ -12,7 +12,6 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, Ui, vec2};
-use egui_commonmark::CommonMarkViewer;
 use ystudio_core::agent::{AgentTask, Change};
 use ystudio_core::chat::{self, Check, Detail, Outcome, Role, Status, Store, Thread};
 use ystudio_core::process::{ProcessSpec, Stream};
@@ -916,7 +915,7 @@ fn message(app: &mut StudioApp, ui: &mut Ui, m: &chat::Message, open: bool, acti
                 });
         }
         (Role::Agent, _) => {
-            CommonMarkViewer::new().max_image_width(Some(320)).show(ui, &mut app.md_cache, &m.text);
+            crate::markdown::show(ui, &mut app.md_cache, crate::markdown::viewer().max_image_width(Some(320)), &m.text);
         }
         (_, Detail::Edits { files }) => {
             for f in files {
@@ -1201,6 +1200,36 @@ fn composer(app: &mut StudioApp, ui: &mut Ui, key: &str) {
 mod tests {
     use super::*;
     use crate::workflow::tests::fake_app;
+
+    /// An agent reply with inline code and code blocks, for checking how code is drawn.
+    pub(crate) const CODE_REPLY: &str = "Still the case. The live install test passed on 2026-11-30 (`20261130-113335`, all phases, no residue), and the recipe sets `scopeTags: [Workstations]` on line `12` of the file.
+
+```powershell
+# Remove the old version first
+$app = Get-Package -Name 'Notepad++' -ErrorAction SilentlyContinue
+if ($app) { Uninstall-Package -InputObject $app -Force }
+Start-Process -FilePath \"$env:TEMP\\setup.exe\" -ArgumentList '/S' -Wait
+```
+
+```yaml
+id: notepadplusplus
+scopeTags: [Workstations]
+version: 8.7.1 # pinned
+```
+";
+
+    #[test]
+    fn code_in_a_reply_is_drawn_in_line_and_highlighted() {
+        let (_dir, mut app) = fake_app();
+        sync(&mut app);
+        let mut t = Thread::for_recipe("code");
+        t.say(Role::User, "Is it still failing?", Detail::default());
+        t.say(Role::Agent, CODE_REPLY, Detail::default());
+        app.chat.threads.push(t);
+        app.chat.selected = Some("code".into());
+        app.chat.open = true;
+        crate::workflow::tests::render(&mut app, "chat-code", 1400, 900);
+    }
 
     #[test]
     fn dots_list_what_needs_the_user_first() {

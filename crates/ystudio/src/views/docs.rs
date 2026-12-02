@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, Ui};
-use egui_commonmark::CommonMarkViewer;
 
 use crate::app::StudioApp;
 use crate::theme;
@@ -50,7 +49,7 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
             ui.separator();
         }
         egui::ScrollArea::vertical().id_salt(("doc", app.docs.selected.clone())).auto_shrink(false).show(ui, |ui| {
-            CommonMarkViewer::new().show(ui, &mut app.md_cache, &app.docs.text);
+            crate::markdown::show(ui, &mut app.md_cache, crate::markdown::viewer(), &app.docs.text);
         });
     });
 }

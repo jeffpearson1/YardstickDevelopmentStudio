@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, RichText, Ui};
-use egui_commonmark::CommonMarkViewer;
 use serde_json::{Map, Value};
 use ystudio_core::plugin::{
     self, ActionKind, AutomationNext, AutomationState, Gate, Health, HostAction, Installed, Lock, Origin, PageKind, PanelKind, RecipeWorkRecord, RecipeWorkState,
@@ -2123,7 +2122,7 @@ fn panels(app: &mut StudioApp, ui: &mut Ui, id: &str, c: &Ctx, dir: &Path) {
             PanelKind::Markdown => {
                 let Some(Some(text)) = cache.markdown.get(&p.title).cloned() else { continue };
                 egui::CollapsingHeader::new(&p.title).id_salt(("plugin-panel", id, &p.title)).default_open(true).show(ui, |ui| {
-                    CommonMarkViewer::new().show(ui, &mut app.md_cache, &text);
+                    crate::markdown::show(ui, &mut app.md_cache, crate::markdown::viewer(), &text);
                 });
             }
             PanelKind::Files => {
@@ -2434,7 +2433,7 @@ fn prompt_modal(app: &mut StudioApp, ctx: &egui::Context, c: &Ctx) {
                 ui.add_space(6.0);
                 if let Some(text) = summary.as_ref() {
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        CommonMarkViewer::new().show(ui, &mut app.md_cache, text);
+                        crate::markdown::show(ui, &mut app.md_cache, crate::markdown::viewer(), text);
                     });
                 } else {
                     ui.label(RichText::new("No summary was written; open the file to review it.").weak());

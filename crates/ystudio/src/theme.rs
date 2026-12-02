@@ -273,6 +273,18 @@ pub mod brand {
 /// Family names registered by [`install_fonts`].
 pub const SEMIBOLD: &str = "semibold";
 pub const ICONS: &str = "icons";
+/// Text and monospace for prose with code in it (see [`inline_code_scope`]):
+/// the same fonts, moved up and down so their baselines meet.
+pub const INLINE_TEXT: &str = "inline-text";
+pub const INLINE_MONO: &str = "inline-mono";
+
+/// How far [`INLINE_MONO`] is moved down. It also draws code blocks in
+/// Markdown, so it moves only a little; [`INLINE_TEXT`] moves up the rest.
+const INLINE_MONO_DOWN: f32 = 1.0;
+/// How far [`INLINE_TEXT`] is moved up, in hundredths of a point.
+static INLINE_TEXT_UP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// [`align_inline_code`] has measured the fonts.
+static INLINE_MEASURED: AtomicBool = AtomicBool::new(false);
 
 pub fn semibold_family() -> FontFamily {
     FontFamily::Name(SEMIBOLD.into())
@@ -309,16 +321,27 @@ pub fn install_fonts(ctx: &egui::Context) {
     };
     let weight = |w: f32| FontTweak { coords: VariationCoords::new([("wght", w)]), ..Default::default() };
 
-    let (regular, semibold) = match read(&["SegUIVar.ttf"]) {
-        Some((_, bytes)) => (add(&mut defs, "segoe-ui", bytes.clone(), weight(400.0)), add(&mut defs, "segoe-ui-semibold", bytes, weight(600.0))),
-        None => (
-            read(&["segoeui.ttf"]).and_then(|(_, b)| add(&mut defs, "segoe-ui", b, FontTweak::default())),
-            read(&["seguisb.ttf"]).and_then(|(_, b)| add(&mut defs, "segoe-ui-semibold", b, FontTweak::default())),
+    let up = FontTweak { y_offset: -(INLINE_TEXT_UP.load(Ordering::Relaxed) as f32) / 100.0, ..Default::default() };
+    let (regular, semibold, inline_text) = match read(&["SegUIVar.ttf"]) {
+        Some((_, bytes)) => (
+            add(&mut defs, "segoe-ui", bytes.clone(), weight(400.0)),
+            add(&mut defs, "segoe-ui-semibold", bytes.clone(), weight(600.0)),
+            add(&mut defs, "segoe-ui-inline", bytes, FontTweak { y_offset: up.y_offset, ..weight(400.0) }),
         ),
+        None => {
+            let regular = read(&["segoeui.ttf"]).map(|(_, b)| b);
+            (
+                regular.clone().and_then(|b| add(&mut defs, "segoe-ui", b, FontTweak::default())),
+                read(&["seguisb.ttf"]).and_then(|(_, b)| add(&mut defs, "segoe-ui-semibold", b, FontTweak::default())),
+                regular.and_then(|b| add(&mut defs, "segoe-ui-inline", b, up)),
+            )
+        }
     };
     let icons = read(&["SegoeIcons.ttf", "segmdl2.ttf"])
         .and_then(|(_, b)| add(&mut defs, "fluent-icons", b, FontTweak { y_offset_factor: 0.08, ..Default::default() }));
-    let mono = read(&["CascadiaMono.ttf", "consola.ttf"]).and_then(|(_, b)| add(&mut defs, "mono", b, FontTweak::default()));
+    let mono_bytes = read(&["CascadiaMono.ttf", "consola.ttf"]).map(|(_, b)| b);
+    let inline_mono = mono_bytes.clone().and_then(|b| add(&mut defs, "inline-mono", b, FontTweak { y_offset: INLINE_MONO_DOWN, ..Default::default() }));
+    let mono = mono_bytes.and_then(|b| add(&mut defs, "mono", b, FontTweak::default()));
     let symbols: Vec<String> = [("segoe-ui-symbol", "seguisym.ttf"), ("segoe-ui-emoji", "seguiemj.ttf")]
         .into_iter()
         .filter_map(|(key, file)| read(&[file]).and_then(|(_, b)| add(&mut defs, key, b, FontTweak::default())))
@@ -328,11 +351,54 @@ pub fn install_fonts(ctx: &egui::Context) {
         first.into_iter().chain(icons.clone()).chain(rest.iter().cloned()).chain(symbols.iter().cloned()).collect()
     };
     let prop = chain(regular.clone(), &default_prop);
-    defs.families.insert(FontFamily::Name(SEMIBOLD.into()), chain(semibold.or(regular), &default_prop));
+    defs.families.insert(FontFamily::Name(SEMIBOLD.into()), chain(semibold.or(regular.clone()), &default_prop));
     defs.families.insert(FontFamily::Name(ICONS.into()), icons.clone().into_iter().chain(prop.iter().cloned()).collect());
-    defs.families.insert(FontFamily::Monospace, chain(mono, &default_mono));
+    defs.families.insert(FontFamily::Monospace, chain(mono.clone(), &default_mono));
+    defs.families.insert(FontFamily::Name(INLINE_MONO.into()), chain(inline_mono.or(mono), &default_mono));
+    defs.families.insert(FontFamily::Name(INLINE_TEXT.into()), chain(inline_text.or(regular.clone()), &default_prop));
     defs.families.insert(FontFamily::Proportional, prop);
     ctx.set_fonts(defs);
+}
+
+/// Measures the text and monospace fonts once they are loaded, and sets how
+/// far [`INLINE_TEXT`] moves up for its baseline to meet [`INLINE_MONO`]'s.
+/// egui lines up the pieces of a sentence by their boxes, not their
+/// baselines, so without this code in a sentence sits a few points high. The
+/// fonts on the machine decide by how much (Consolas sits higher than Cascadia
+/// Mono), so it is measured rather than fixed.
+pub fn align_inline_code(ctx: &egui::Context) {
+    if INLINE_MEASURED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let ascent = |font: egui::FontId| {
+        ctx.fonts_mut(|f| f.layout_no_wrap("Ag".into(), font, Color32::WHITE).rows[0].row.glyphs.first().map_or(0.0, |g| g.font_ascent))
+    };
+    let body = ascent(egui::FontId::proportional(14.0));
+    let mono = ascent(egui::FontId::monospace(13.0));
+    // Top-aligned, a baseline sits its ascent below the top of the line.
+    let up = (body - mono - INLINE_MONO_DOWN).max(0.0);
+    let hundredths = (up * 100.0).round() as i32;
+    if hundredths != INLINE_TEXT_UP.load(Ordering::Relaxed) {
+        INLINE_TEXT_UP.store(hundredths, Ordering::Relaxed);
+        install_fonts(ctx);
+    }
+}
+
+/// Lays out prose with code in it so the code sits on the sentence's
+/// baseline: every piece of a line top-aligned, in [`INLINE_TEXT`] and
+/// [`INLINE_MONO`]. For Markdown, where each piece of a sentence is its own label.
+pub fn inline_code_scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.override_text_valign = Some(egui::Align::TOP);
+        for (text_style, family) in [(egui::TextStyle::Body, INLINE_TEXT), (egui::TextStyle::Monospace, INLINE_MONO)] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.family = FontFamily::Name(family.into());
+            }
+        }
+        add(ui)
+    })
+    .inner
 }
 
 /// Installs the Fluent style for both themes and activates one.
@@ -781,3 +847,4 @@ pub fn status_dot(ui: &mut Ui, status: ystudio_core::chat::Status, selected: boo
     }
     resp.on_hover_text(format!("{name} · {}", status.label()))
 }
+
