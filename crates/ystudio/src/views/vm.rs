@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, Ui};
-use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, VmState};
+use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, VmState, iso::Edition};
 
 use super::settings::{GROUP_GAP, form_row};
 use crate::app::{JobKind, StudioApp};
@@ -25,6 +25,8 @@ pub struct VmUiState {
     pending_build: bool,
     /// The most recent build job.
     pub build_job: Option<u64>,
+    /// The editions in the chosen ISO, read once per path.
+    editions: Option<(PathBuf, Result<Vec<Edition>, String>)>,
 }
 
 impl Default for VmUiState {
@@ -32,7 +34,7 @@ impl Default for VmUiState {
         let state_path = VmState::default_path();
         // Tests never read this computer's real record.
         let state = if cfg!(test) { None } else { VmState::load_from(&state_path) };
-        Self { check: CheckState::Idle, state, state_path, build_modal: None, pending_build: false, build_job: None }
+        Self { check: CheckState::Idle, state, state_path, build_modal: None, pending_build: false, build_job: None, editions: None }
     }
 }
 
@@ -154,7 +156,7 @@ pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
         egui::Grid::new("vm-build-grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for (label, value) in [
                 ("VM", format!("{}: {} processors, {} GB memory, up to {} GB disk", s.name, s.cpus, s.memory_gb, s.disk_gb)),
-                ("Windows", format!("{} from {media}", vm::EDITION)),
+                ("Windows", format!("{} from {media}", s.edition)),
                 ("Kept in", s.folder.join(&s.name).display().to_string()),
                 ("Network", format!("A new internal switch '{}' with NAT on {}", s.switch_name, s.nat_prefix)),
                 ("Takes", "20 to 40 minutes. You can keep working meanwhile.".to_string()),
@@ -247,6 +249,7 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
     let built = app.vm_ui.state.is_some();
     let locked = "Fixed once the VM is built.";
     let s = &mut app.settings.vm;
+    let cache = &mut app.vm_ui.editions;
 
     form_row(ui, "Use it for live tests", Some("Which machine a live test installs on."), |ui| {
         save |= ui.checkbox(&mut s.prefer, "Run live tests in the VM once it is ready").changed();
@@ -257,7 +260,7 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
         };
         ui.label(RichText::new(note).small().weak());
     });
-    form_row(ui, "Windows media", Some("Your organisation's volume-license Windows 11 Enterprise ISO. The VM is built from it."), |ui| {
+    form_row(ui, "Windows media", Some("Your organisation's volume-license Windows 11 ISO. The VM is built from it."), |ui| {
         ui.horizontal(|ui| {
             let shown = s.media.as_ref().map(|m| m.display().to_string()).unwrap_or_else(|| "No ISO chosen".into());
             ui.add(egui::Label::new(RichText::new(shown).weak()).truncate());
@@ -266,6 +269,11 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
             if ui.button("\u{E8E5}  Choose ISO…").clicked()
                 && let Some(p) = rfd::FileDialog::new().set_title("Choose the Windows 11 ISO").add_filter("Disc images", &["iso"]).pick_file()
             {
+                if let Ok(found) = editions_in(cache, &p)
+                    && let Some(pick) = pick_edition(&s.edition, &found)
+                {
+                    s.edition = pick;
+                }
                 s.media = Some(p);
                 save = true;
             }
@@ -274,6 +282,9 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
                 save = true;
             }
         });
+    });
+    form_row(ui, "Edition", Some("Which Windows 11 edition in the ISO the VM runs. Volume-license media usually carries several."), |ui| {
+        save |= edition_picker(ui, s, cache, built);
     });
     form_row(ui, "VM name", Some("Its name in Hyper-V Manager."), |ui| {
         let r = ui.add_enabled(!built, egui::TextEdit::singleline(&mut s.name).desired_width(240.0));
@@ -335,6 +346,80 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
     if save {
         app.save_settings();
     }
+}
+
+/// The editions in an ISO, read once per path.
+fn editions_in(cache: &mut Option<(PathBuf, Result<Vec<Edition>, String>)>, iso: &Path) -> Result<Vec<Edition>, String> {
+    if cache.as_ref().is_none_or(|(p, _)| p != iso) {
+        // The first cause is the plain reason; the path is already on screen.
+        let read = vm::iso::editions(iso).map_err(|e| e.chain().nth(1).map_or_else(|| e.to_string(), ToString::to_string));
+        *cache = Some((iso.to_path_buf(), read));
+    }
+    cache.as_ref().map(|(_, r)| r.clone()).unwrap_or_else(|| Err(String::new()))
+}
+
+/// The 64-bit editions the VM can be built from.
+fn x64_names(found: &[Edition]) -> Vec<String> {
+    found.iter().filter(|e| e.x64).map(|e| e.name.clone()).collect()
+}
+
+/// The edition to switch to when a new ISO lacks the current one: Enterprise
+/// if it has it, else its first 64-bit edition. None keeps the current one.
+pub(crate) fn pick_edition(current: &str, found: &[Edition]) -> Option<String> {
+    let names = x64_names(found);
+    if names.iter().any(|n| n == current) {
+        return None;
+    }
+    names.iter().find(|n| *n == vm::DEFAULT_EDITION).or(names.first()).cloned()
+}
+
+/// The edition row: a dropdown when the ISO holds several. Returns whether the setting changed.
+fn edition_picker(ui: &mut Ui, s: &mut vm::VmSettings, cache: &mut Option<(PathBuf, Result<Vec<Edition>, String>)>, built: bool) -> bool {
+    let Some(media) = s.media.clone() else {
+        ui.label(RichText::new(format!("{} (choose an ISO to see what it holds)", s.edition)).weak());
+        return false;
+    };
+    let found = match editions_in(cache, &media) {
+        Ok(found) => found,
+        Err(why) => {
+            ui.label(&s.edition);
+            ui.label(RichText::new(format!("The editions in this ISO could not be read: {why}. The build checks for this edition by name.")).small().color(theme::amber()));
+            return false;
+        }
+    };
+    let names = x64_names(&found);
+    let mut changed = false;
+    match names.len() {
+        0 => {
+            ui.label(RichText::new("This ISO has no 64-bit edition of Windows, which the VM needs.").color(theme::red()));
+            return false;
+        }
+        1 if names[0] == s.edition => {
+            ui.label(&s.edition);
+        }
+        _ => {
+            ui.add_enabled_ui(!built, |ui| {
+                egui::ComboBox::from_id_salt("vm-edition").selected_text(&s.edition).width(280.0).show_ui(ui, |ui| {
+                    for name in &names {
+                        changed |= ui.selectable_value(&mut s.edition, name.clone(), name).changed();
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text("Fixed once the VM is built.");
+        }
+    }
+    let chosen = found.iter().find(|e| e.x64 && e.name == s.edition);
+    match chosen {
+        None => {
+            ui.label(RichText::new(format!("This ISO has no '{}'. Choose an edition.", s.edition)).small().color(theme::amber()));
+        }
+        Some(e) if !(e.edition_id.starts_with("Enterprise") || e.edition_id.starts_with("Education")) => {
+            ui.label(RichText::new("Some Intune policies apply only to Enterprise and Education, so tests of them need one of those.").small().weak());
+        }
+        Some(_) => {}
+    }
+    changed
 }
 
 fn check_row(app: &mut StudioApp, ui: &mut Ui) {
@@ -447,6 +532,43 @@ mod tests {
         app.vm_ui = VmUiState::with_state_for_tests(Some(built(30)), dir.path());
         render(&mut app, "vm-stale", 1400, 2400);
         render(&mut app, "vm-narrow", 900, 600);
+    }
+
+    fn edition(name: &str, id: &str, x64: bool) -> ystudio_core::vm::iso::Edition {
+        ystudio_core::vm::iso::Edition { index: 1, name: name.into(), edition_id: id.into(), x64 }
+    }
+
+    #[test]
+    fn a_new_iso_keeps_the_edition_or_prefers_enterprise() {
+        let both = [edition("Windows 11 Pro", "Professional", true), edition("Windows 11 Enterprise", "Enterprise", true)];
+        assert_eq!(super::pick_edition("Windows 11 Pro", &both), None);
+        assert_eq!(super::pick_edition("Windows 11 Education", &both).as_deref(), Some("Windows 11 Enterprise"));
+        let pro = [edition("Windows 11 Enterprise", "Enterprise", false), edition("Windows 11 Pro", "Professional", true)];
+        assert_eq!(super::pick_edition("Windows 11 Enterprise", &pro).as_deref(), Some("Windows 11 Pro"));
+        assert_eq!(super::pick_edition("Windows 11 Enterprise", &[]), None);
+    }
+
+    #[test]
+    fn the_edition_row_offers_the_isos_editions_or_says_why_not() {
+        let (dir, mut app) = fake_app();
+        app.view = View::Settings;
+        app.vm_ui = VmUiState::with_state_for_tests(None, dir.path());
+        // Not a real ISO: the row says the editions could not be read.
+        usable(&mut app, dir.path());
+        render(&mut app, "vm-edition-unreadable", 1400, 2400);
+        assert!(matches!(&app.vm_ui.editions, Some((_, Err(_)))));
+        let iso = app.settings.vm.media.clone().unwrap();
+        let found = vec![
+            edition("Windows 11 Education", "Education", true),
+            edition("Windows 11 Enterprise", "Enterprise", true),
+            edition("Windows 11 Pro", "Professional", true),
+        ];
+        app.vm_ui.editions = Some((iso, Ok(found)));
+        render(&mut app, "vm-edition-dropdown", 1400, 2400);
+        app.settings.vm.edition = "Windows 11 Pro".into();
+        render(&mut app, "vm-edition-pro", 1400, 2400);
+        app.settings.vm.edition = "Windows 11 Home".into();
+        render(&mut app, "vm-edition-missing", 1400, 2400);
     }
 
     #[test]

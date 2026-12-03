@@ -332,11 +332,21 @@ computer, so nothing a recipe installs stays behind. The VM is built once from v
 the user provides (an ISO; the Studio never downloads Windows), kept up to date, and saved as the
 `YDS-Clean` checkpoint. Every live test restores that checkpoint first.
 
-- **Settings (`VmSettings`).** The ISO, the VM's name and folder (default
+- **Settings (`VmSettings`).** The ISO and the edition in it (by image name; default
+  `Windows 11 Enterprise`), the VM's name and folder (default
   `%ProgramData%\YardstickStudio\VMs`), processors, memory and disk (Windows 11's minimums are
   enforced: 2, 4 GB, 64 GB), the NAT network (a private `/16`–`/29`; default `192.168.250.0/24`),
   whether to keep a checkpoint after a failed test, and the update reminder (default 7 days). The
-  name, folder, disk and network are fixed once the VM is built, so a change cannot orphan it.
+  name, folder, disk, network and edition are fixed once the VM is built, so a change cannot
+  orphan it.
+- **Editions in the ISO (`vm::iso`).** Mounting an ISO needs administrator rights on Windows
+  Server, so the card reads the editions straight from the file: UDF from the anchor at sector 256
+  to `sources\install.wim` (or `install.esd`; Windows media's ISO 9660 side holds only a readme),
+  then the WIM header's XML resource, mapped across the file's extents. The ISO is treated as
+  untrusted: every offset is bounds-checked, the folder and XML sizes are capped, and only
+  recorded short/long/inline extents are followed. The 64-bit editions fill a dropdown when there
+  are several; choosing an ISO that lacks the current edition switches to Enterprise, else its
+  first edition. A note says that some Intune policies need Enterprise or Education.
 - **The VM record (`VmState`).** `%APPDATA%\YardstickStudio\vm\state.json`, written by the
   Studio from the result an elevated build or maintenance reports: the VM's name and Hyper-V id, its checkpoint and
   when it was taken, and the guest's edition and build. The unelevated Studio cannot ask Hyper-V
@@ -368,8 +378,8 @@ The script:
 1. creates the internal switch (gateway: the network's first address on the host adapter) and
    the `NetNat` for the configured prefix, if missing; any other switch or NAT is left alone, and
    a non-internal switch of the same name is refused;
-2. mounts the ISO read-only, picks the `Windows 11 Enterprise` image (anything else is refused
-   with the editions it found), creates the dynamic VHDX (GPT: EFI, MSR, Windows), applies the
+2. mounts the ISO read-only, picks the image named in the settings (one it does not have is
+   refused with the editions it found; a non-x64 one is refused too), creates the dynamic VHDX (GPT: EFI, MSR, Windows), applies the
    image, runs `bcdboot /f UEFI`, and writes `Windows\Panther\unattend.xml`: computer name (the VM
    name cut to 15 characters), the image's language, this computer's time zone, OOBE skipped, a
    local administrator `ydsadmin` with a random password, and automatic sign-in;

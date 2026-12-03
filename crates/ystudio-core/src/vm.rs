@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::process::ProcessSpec;
 pub use crate::tenant::{Check, CheckLevel};
 
+pub mod iso;
+
 pub const CHECK_SCRIPT: &str = include_str!("vm/check.ps1");
 const CHECK_FILE: &str = "Studio-VmCheck.ps1";
 /// The checkpoint every live test starts from.
@@ -43,6 +45,9 @@ pub struct VmSettings {
     pub name: String,
     /// The Windows 11 volume-license ISO the VM is built from.
     pub media: Option<PathBuf>,
+    /// The image the VM is built from, by its name in the ISO: volume-license
+    /// media carries several editions.
+    pub edition: String,
     /// Where the VM's configuration and virtual disk are kept.
     pub folder: PathBuf,
     pub cpus: u32,
@@ -65,6 +70,7 @@ impl Default for VmSettings {
             prefer: true,
             name: "YDS-Test".into(),
             media: None,
+            edition: DEFAULT_EDITION.into(),
             folder: default_folder(),
             cpus: 4,
             memory_gb: 8,
@@ -96,6 +102,9 @@ impl VmSettings {
             None => out.push("Choose the Windows 11 ISO the VM is built from.".into()),
             Some(m) if !m.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) => out.push(format!("'{}' is not an ISO file.", m.display())),
             Some(_) => {}
+        }
+        if self.edition.trim().is_empty() {
+            out.push("Choose the Windows edition the VM is built from.".into());
         }
         if !self.folder.is_absolute() {
             out.push("The VM folder must be a full path, such as C:\\ProgramData\\YardstickStudio\\VMs.".into());
@@ -303,8 +312,8 @@ impl CheckReport {
 
 pub const BUILD_SCRIPT: &str = include_str!("vm/build.ps1");
 const BUILD_FILE: &str = "Studio-VmBuild.ps1";
-/// The edition the VM is built from; volume-license media carries several.
-pub const EDITION: &str = "Windows 11 Enterprise";
+/// The edition chosen until the user picks another: Intune's policies all apply to it.
+pub const DEFAULT_EDITION: &str = "Windows 11 Enterprise";
 /// The line a VM script ends with: this prefix, then its result as JSON.
 pub const RESULT_PREFIX: &str = "YDS-RESULT ";
 
@@ -355,7 +364,7 @@ pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Resul
         "name": settings.name,
         "computerName": computer_name(&settings.name),
         "media": media.to_string_lossy(),
-        "edition": EDITION,
+        "edition": settings.edition.trim(),
         "folder": settings.folder.to_string_lossy(),
         "cpus": settings.cpus,
         "memoryGb": settings.memory_gb,
@@ -468,7 +477,7 @@ mod tests {
         std::fs::write(&path, r#"{"vm": {"prefer": false, "name": "Lab"}}"#).unwrap();
         let vm = crate::settings::Settings::load_from(&path).vm;
         assert!(!vm.prefer);
-        assert_eq!((vm.name.as_str(), vm.cpus), ("Lab", 4));
+        assert_eq!((vm.name.as_str(), vm.cpus, vm.edition.as_str()), ("Lab", 4, DEFAULT_EDITION));
     }
 
     #[test]
@@ -482,13 +491,14 @@ mod tests {
             memory_gb: 2,
             disk_gb: 40,
             nat_prefix: "8.8.8.0/24".into(),
+            edition: " ".into(),
             ..VmSettings::default()
         };
         let p = s.problems();
-        assert_eq!(p.len(), 8, "{p:#?}");
+        assert_eq!(p.len(), 9, "{p:#?}");
         assert!(p[0].contains("'my vm'") && p[1].contains("switch name"));
-        assert!(p[2].contains("not an ISO") && p[3].contains("full path"));
-        assert!(p[7].contains("not a private network"));
+        assert!(p[2].contains("not an ISO") && p[3].contains("Windows edition") && p[4].contains("full path"));
+        assert!(p[8].contains("not a private network"));
     }
 
     #[test]
@@ -592,7 +602,7 @@ mod tests {
         let input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.path().join(r"job\input.json")).unwrap()).unwrap();
         assert_eq!(input["name"], "Lab_VM");
         assert_eq!(input["computerName"], "Lab-VM");
-        assert_eq!(input["edition"], EDITION);
+        assert_eq!(input["edition"], DEFAULT_EDITION);
         assert_eq!(input["media"], iso.to_string_lossy().as_ref());
         assert_eq!(input["credentialPath"], credential.to_string_lossy().as_ref());
         assert_eq!((input["cpus"].as_u64(), input["diskGb"].as_u64()), (Some(4), Some(80)));
