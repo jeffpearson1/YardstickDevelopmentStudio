@@ -228,7 +228,16 @@ try {
     $windowsLetter = (Get-Partition -DiskNumber $number -PartitionNumber $windows.PartitionNumber).DriveLetter
 
     Say 'Applying Windows to the disk. This takes several minutes.'
-    Expand-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -ApplyPath "${windowsLetter}:\" | Out-Null
+    # dism.exe rather than Expand-WindowsImage: the cmdlet runs DISM inside this
+    # process, and a crash there ended the whole script with no message and no cleanup.
+    $dismLog = Join-Path $vmFolder 'dism-apply.log'
+    $out = & "$env:SystemRoot\System32\Dism.exe" /English /Apply-Image "/ImageFile:$wim" "/Index:$($pick.ImageIndex)" "/ApplyDir:${windowsLetter}:\" "/LogPath:$dismLog" 2>&1
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $said = @($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '^\[[= .%0-9]*\]$' }) | Select-Object -Last 4
+        $logged = @(Get-Content -LiteralPath $dismLog -ErrorAction SilentlyContinue | Where-Object { $_ -match ', Error ' } | ForEach-Object { ($_ -split ', Error\s+', 2)[1].Trim() }) | Select-Object -Last 3
+        throw ("Applying Windows failed (DISM exit code {0}, 0x{1:X8}). {2} {3}" -f $code, $code, ($said -join ' '), ($logged -join ' ')).Trim()
+    }
     $out = & "$env:SystemRoot\System32\bcdboot.exe" "${windowsLetter}:\Windows" /s "${systemLetter}:" /f UEFI 2>&1
     if ($LASTEXITCODE -ne 0) { throw "bcdboot failed: $out" }
 
