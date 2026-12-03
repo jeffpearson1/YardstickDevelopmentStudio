@@ -183,6 +183,12 @@ try {
 
     # ---- media ------------------------------------------------------------------
     $image = Get-DiskImage -ImagePath $media
+    if ($image.Attached -and -not ($image | Get-Volume).DriveLetter) {
+        # Mounted without a drive letter (an interrupted eject or build): mount it afresh.
+        Say "Remounting $([System.IO.Path]::GetFileName($media)), which is mounted without a drive letter."
+        Dismount-DiskImage -ImagePath $media | Out-Null
+        $image = Get-DiskImage -ImagePath $media
+    }
     if (-not $image.Attached) {
         Say "Mounting $([System.IO.Path]::GetFileName($media))."
         Mount-DiskImage -ImagePath $media -Access ReadOnly -StorageType ISO | Out-Null
@@ -190,6 +196,9 @@ try {
         $image = Get-DiskImage -ImagePath $media
     }
     $isoLetter = ($image | Get-Volume).DriveLetter
+    if (-not $isoLetter) {
+        throw "Windows mounted $([System.IO.Path]::GetFileName($media)) without a drive letter. Check that automatic drive letters are on (mountvol /E) and that a letter is free."
+    }
     $wim = "${isoLetter}:\sources\install.wim"
     if (-not (Test-Path -LiteralPath $wim)) { $wim = "${isoLetter}:\sources\install.esd" }
     if (-not (Test-Path -LiteralPath $wim)) { throw "$([System.IO.Path]::GetFileName($media)) is not Windows installation media (no sources\install.wim)." }
