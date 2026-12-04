@@ -338,21 +338,8 @@ pub fn task_id(task: &AgentTask) -> Option<String> {
 /// The consent dialog's choice of machine, offered once the test VM is ready.
 /// Returns whether this run's live tests go to the VM.
 fn vm_choice(app: &mut StudioApp, ui: &mut egui::Ui) -> bool {
-    if !crate::views::vm::ready(app) {
-        return false;
-    }
-    let default = app.settings.vm.prefer;
-    let mut in_vm = app.workflow.options.vm.unwrap_or(default);
-    let label = format!("Run live tests in the test VM '{}'", app.settings.vm.name);
-    let hover = if default {
-        "The default (Settings > Test machine). Untick to install on this computer instead, for this run only."
-    } else {
-        "Live tests run on this computer by default (Settings > Test machine). Tick to use the VM for this run."
-    };
-    if ui.checkbox(&mut in_vm, label).on_hover_text(hover).changed() {
-        app.workflow.options.vm = Some(in_vm);
-    }
-    in_vm
+    let ready = crate::views::vm::ready(app);
+    crate::views::vm::choice_checkbox(ui, &app.settings.vm, ready, &mut app.workflow.options.vm, "Run live tests in the test VM")
 }
 
 pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
@@ -670,7 +657,7 @@ fn advance(app: &mut StudioApp) {
             }
         };
         if step == Step::Live && target == ystudio_core::vm::TestTarget::Vm {
-            let proc = match crate::elevation::vm_test(app, &path) {
+            let proc = match crate::elevation::vm_test(app, &path, &InstallTestOptions::live()) {
                 crate::elevation::Live::Started(proc) => proc,
                 crate::elevation::Live::Waiting => {
                     app.workflow.message = format!("{id}: waiting for UAC approval to run the live test in the test VM");
@@ -1359,6 +1346,63 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         assert!(app.workflow.message.contains("not ready") || app.status.text.contains("not ready"), "{} / {}", app.workflow.message, app.status.text);
         assert_ne!(trace(&dir).last().map(String::as_str), Some("Live elevated"));
         assert!(!trace(&dir).iter().any(|t| t.starts_with("Live")));
+    }
+
+    /// The Test tab with `app` open and its live consent given.
+    fn bench_live(app: &mut StudioApp, dir: &std::path::Path) {
+        app.open_recipe(&dir.join(r"Recipes\Development\app.yaml"));
+        app.bench.live_ack = true;
+    }
+
+    #[test]
+    fn the_test_tab_sends_its_live_test_to_a_ready_vm_and_waits_for_uac() {
+        let (dir, mut app) = fake_app();
+        ready_vm(&mut app, dir.path());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.elevation = crate::elevation::State::Waiting { rx, since: std::time::Instant::now() };
+        bench_live(&mut app, dir.path());
+        assert!(app.run_step(Step::Live));
+        assert!(app.bench.vm_pending.as_ref().is_some_and(|(id, _)| id == "app"));
+        assert_eq!(app.step_state("app", Step::Live), Some(StepState::Running));
+        assert!(app.jobs.is_empty(), "nothing runs on this computer");
+        // The pending test keeps the session from closing.
+        app.poll_for_tests();
+        assert!(crate::elevation::waiting(&app));
+        // A declined prompt fails the step instead of leaving it waiting.
+        app.elevation = crate::elevation::State::Unavailable("The UAC prompt was declined.".into());
+        app.poll_for_tests();
+        assert!(app.bench.vm_pending.is_none());
+        assert_eq!(app.step_state("app", Step::Live), Some(StepState::Fail));
+        assert!(app.status.text.contains("declined"), "{}", app.status.text);
+    }
+
+    #[test]
+    fn the_test_tab_never_moves_a_vm_test_to_this_computer() {
+        let (dir, mut app) = fake_app();
+        bench_live(&mut app, dir.path());
+        app.bench.vm = Some(true);
+        assert!(!app.run_step(Step::Live));
+        assert!(app.status.text.contains("not ready"), "{}", app.status.text);
+        assert!(app.jobs.is_empty());
+        // Choosing this computer over a ready VM runs the harness here.
+        ready_vm(&mut app, dir.path());
+        bench_live(&mut app, dir.path());
+        app.bench.vm = Some(false);
+        assert!(app.run_step(Step::Live));
+        assert!(app.bench.vm_pending.is_none());
+        assert_eq!(app.jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_test_tab_live_dialog_offers_the_ready_vm() {
+        let (dir, mut app) = fake_app();
+        app.open_recipe(&dir.path().join(r"Recipes\Development\app.yaml"));
+        app.view = crate::app::View::TestBench;
+        app.bench.live_modal = true;
+        ready_vm(&mut app, dir.path());
+        render(&mut app, "live-modal-vm", 1400, 900);
+        app.bench.vm = Some(false);
+        render(&mut app, "live-modal-this-computer", 1400, 900);
     }
 
     #[test]

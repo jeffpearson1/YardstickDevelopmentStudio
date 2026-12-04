@@ -443,7 +443,12 @@ The script:
    `YDS-RESULT {json}`. A script failure's `YDS-RESULT {"ok":false…}` counts as environmental,
    so it never goes to a repair agent.
 
-The Test tab's own live test still runs on this computer.
+The Test tab's *Live* button (and chat's `/live`, which opens it) does the same: its dialog has
+*Run the live test in the test VM* (its choice lasts for that test), words its warning and consent
+for the VM, and greys out `-Force`, which the worker refuses there. A VM test it starts while the
+UAC prompt is up waits in `BenchState::vm_pending` and starts when the session is ready, or
+fails the step if elevation is declined; a pending or running Test tab live test keeps the
+session open.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

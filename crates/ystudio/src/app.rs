@@ -464,6 +464,10 @@ pub struct BenchState {
     pub live_ack: bool,
     pub last_job: Option<u64>,
     pub last_run: Option<InstallRun>,
+    /// The live test dialog's choice of machine; None follows the default (`views::vm::live_target`).
+    pub vm: Option<bool>,
+    /// A live test for the test VM waiting for the elevated session: (recipe id, path).
+    pub vm_pending: Option<(String, PathBuf)>,
 }
 
 impl Default for BenchState {
@@ -477,6 +481,8 @@ impl Default for BenchState {
             live_ack: false,
             last_job: None,
             last_run: None,
+            vm: None,
+            vm_pending: None,
         }
     }
 }
@@ -1223,6 +1229,7 @@ impl StudioApp {
         self.poll_scan();
         self.poll_git_status();
         views::vm::poll(self);
+        self.poll_bench_vm();
         crate::elevation::poll(self);
         crate::workflow::poll(self);
         views::chat::poll(self);
@@ -1291,6 +1298,12 @@ impl StudioApp {
         } else if cancelled && matches!(kind, JobKind::Agent { batch_item: Some(_), .. }) {
             views::batch::stop_queue(self);
         }
+        // A VM test that installed what the harness needs saved the clean checkpoint again.
+        if matches!(kind, JobKind::Harness { step: Step::Live, .. } | JobKind::WorkflowHarness { step: Step::Live, .. })
+            && let Some(unix) = ystudio_core::vm::recheckpointed(text.lines())
+        {
+            views::vm::checkpoint_saved(self, unix);
+        }
         match kind {
             JobKind::Harness { step, recipe_id } => {
                 let mut state = if ok { StepState::Pass } else { StepState::Fail };
@@ -1330,10 +1343,6 @@ impl StudioApp {
             JobKind::SetupStatus { result } => views::setup::status_finished(self, ok, &result),
             JobKind::Setup { result } => views::setup::setup_finished(self, ok, &result),
             JobKind::WorkflowHarness { step, recipe_id } => {
-                // A VM test that installed what the harness needs saved the clean checkpoint again.
-                if let Some(unix) = ystudio_core::vm::recheckpointed(text.lines()) {
-                    views::vm::checkpoint_saved(self, unix);
-                }
                 crate::workflow::harness_finished(self, step, &recipe_id, ok, started, text);
             }
             JobKind::WorkflowRepair { before } => {
@@ -1660,6 +1669,42 @@ impl StudioApp {
         }
     }
 
+    /// Starts the Test tab's live test in the test VM, or waits for the elevated
+    /// session it needs. Returns false if it could not start.
+    fn start_bench_vm(&mut self, id: String, path: PathBuf) -> bool {
+        // The VM starts clean, so -Force is never needed there; the worker refuses it.
+        let options = InstallTestOptions { force: false, ..self.bench.live_options.clone() };
+        match crate::elevation::vm_test(self, &path, &options) {
+            crate::elevation::Live::Started(proc) => {
+                let job = self.add_job(*proc, JobKind::Harness { step: Step::Live, recipe_id: id.clone() });
+                self.bench.steps.insert((id, Step::Live), StepState::Running);
+                self.bench.last_job = Some(job);
+                self.console_open = true;
+                true
+            }
+            crate::elevation::Live::Waiting => {
+                self.bench.steps.insert((id.clone(), Step::Live), StepState::Running);
+                self.bench.vm_pending = Some((id, path));
+                self.notify("Approve the UAC prompt to run the live test in the test VM.");
+                true
+            }
+            crate::elevation::Live::Blocked(reason) => {
+                self.bench.steps.insert((id, Step::Live), StepState::Fail);
+                self.error(format!("The live test did not run in the test VM: {reason}"));
+                false
+            }
+        }
+    }
+
+    /// Starts a Test tab VM test once the UAC prompt is answered.
+    fn poll_bench_vm(&mut self) {
+        if self.bench.vm_pending.is_none() || crate::elevation::waiting(self) {
+            return;
+        }
+        let (id, path) = self.bench.vm_pending.take().unwrap();
+        self.start_bench_vm(id, path);
+    }
+
     /// Runs one step against the open recipe. Returns false if it could not start.
     pub fn run_step(&mut self, step: Step) -> bool {
         let Some(r) = &self.recipe else { return false };
@@ -1691,8 +1736,18 @@ impl StudioApp {
         if self.recipe.as_ref().is_some_and(OpenRecipe::dirty) && !self.save_recipe() {
             return false;
         }
-        let Some(ws) = &self.ws else { return false };
         let path = self.recipe.as_ref().unwrap().path.clone();
+        if step == Step::Live {
+            match views::vm::live_target(self, self.bench.vm) {
+                Ok(ystudio_core::vm::TestTarget::Vm) => return self.start_bench_vm(id, path),
+                Ok(ystudio_core::vm::TestTarget::ThisComputer) => {}
+                Err(reason) => {
+                    self.error(format!("{reason} The live test did not run."));
+                    return false;
+                }
+            }
+        }
+        let Some(ws) = &self.ws else { return false };
         let action = match step {
             Step::Schema => harness::HarnessAction::Schema { recipe: path },
             Step::Download => harness::HarnessAction::Lab { recipe: path, stage: harness::LabStage::Download },

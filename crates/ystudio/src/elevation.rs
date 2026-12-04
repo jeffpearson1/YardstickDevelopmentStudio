@@ -84,7 +84,12 @@ pub fn poll(app: &mut StudioApp) {
 }
 
 fn in_use(app: &StudioApp) -> bool {
-    crate::workflow::busy(app) || !app.batch.queue.is_empty() || crate::views::vm::building(app)
+    crate::workflow::busy(app)
+        || !app.batch.queue.is_empty()
+        || crate::views::vm::building(app)
+        // The Test tab's live test, waiting for the session or running in the VM through it.
+        || app.bench.vm_pending.is_some()
+        || app.job_running(|k| matches!(k, crate::app::JobKind::Harness { step: crate::app::Step::Live, .. }))
 }
 
 /// Starts a system-context live install test in the elevated worker.
@@ -110,7 +115,7 @@ pub fn install_test(app: &mut StudioApp, recipe: &Path) -> Live {
 
 /// Starts a live install test in the test VM. Every Hyper-V step needs the
 /// elevated worker, so this asks for elevation whatever the recipe's context.
-pub fn vm_test(app: &mut StudioApp, recipe: &Path) -> Live {
+pub fn vm_test(app: &mut StudioApp, recipe: &Path, options: &InstallTestOptions) -> Live {
     if matches!(app.elevation, State::Off) {
         begin(app);
     }
@@ -119,7 +124,7 @@ pub fn vm_test(app: &mut StudioApp, recipe: &Path) -> Live {
     match &mut app.elevation {
         State::Off | State::Waiting { .. } => Live::Waiting,
         State::Unavailable(reason) => Live::Blocked(reason.clone()),
-        State::Ready { session, tests, .. } => match session.vm_test(ws, recipe, &InstallTestOptions::live(), &app.settings, Some(waker)) {
+        State::Ready { session, tests, .. } => match session.vm_test(ws, recipe, options, &app.settings, Some(waker)) {
             Ok(proc) => {
                 *tests += 1;
                 Live::Started(Box::new(proc))

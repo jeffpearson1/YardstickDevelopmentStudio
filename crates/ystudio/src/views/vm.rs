@@ -62,6 +62,25 @@ pub fn live_target(app: &StudioApp, choice: Option<bool>) -> Result<vm::TestTarg
     }
 }
 
+/// The consent dialogs' *Run … in the test VM* box, shown once the VM is ready
+/// and ticked by default when the settings prefer it. A change becomes `choice`.
+/// Returns whether the live test goes to the VM.
+pub fn choice_checkbox(ui: &mut Ui, settings: &vm::VmSettings, ready: bool, choice: &mut Option<bool>, label: &str) -> bool {
+    if !ready {
+        return false;
+    }
+    let mut in_vm = choice.unwrap_or(settings.prefer);
+    let hover = if settings.prefer {
+        "The default (Settings > Test machine). Untick to install on this computer instead, this time only."
+    } else {
+        "Live tests run on this computer by default (Settings > Test machine). Tick to use the VM this time."
+    };
+    if ui.checkbox(&mut in_vm, format!("{label} '{}'", settings.name)).on_hover_text(hover).changed() {
+        *choice = Some(in_vm);
+    }
+    in_vm
+}
+
 /// A VM test saved the clean checkpoint again (after installing what the harness needs).
 pub fn checkpoint_saved(app: &mut StudioApp, unix: u64) {
     let Some(state) = app.vm_ui.state.as_mut() else { return };
