@@ -18,7 +18,11 @@
 # YDS-Clean checkpoint). It never touches another VM, switch or NAT network.
 #
 # in.json: { name, computerName, media, edition, folder, cpus, memoryGb, diskGb,
-#            switchName, natPrefix, credentialPath }
+#            switchName, natPrefix, credentialPath, replaceId }
+#
+# replaceId: the Hyper-V id of the VM a rebuild replaces. Only a VM with that id
+# and the Studio's note is removed when it already has YDS-Clean. A failed
+# result says "replaced": true once that VM is gone.
 param(
     [Parameter(Mandatory)][string]$InputPath
 )
@@ -109,7 +113,9 @@ $vmFolder = Join-Path ([string]$in.folder) $name
 $vhdPath = Join-Path $vmFolder "$name.vhdx"
 $buildMarker = Join-Path $vmFolder 'yds-build.txt'
 $media = [string]$in.media
+$replaceId = [string]$in.replaceId
 $isoMountedHere = $false
+$replaced = $false
 $vhdMounted = $false
 $vm = $null
 
@@ -120,17 +126,32 @@ try {
     }
     Import-Module Hyper-V, Storage, Dism -ErrorAction Stop
 
+    # The tests' and updates' lock: a rebuild never removes a VM in use.
+    $mutex = New-Object System.Threading.Mutex($false, "Global\YDS-VmTest-$name")
+    try { $owned = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) {
+        Say "A test or update is using '$name'. Waiting for it to finish."
+        try { [void]$mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    }
+
     # ---- leftovers of an interrupted build ------------------------------------
     $existing = Get-VM -Name $name -ErrorAction SilentlyContinue
     if ($existing) {
         $ours = [string]$existing.Notes -like "*$marker*"
         $clean = Get-VMSnapshot -VM $existing -Name $checkpointName -ErrorAction SilentlyContinue
-        if (-not $ours -or $clean) {
+        # A rebuild replaces the VM the Studio recorded, and only that one.
+        $replacing = $ours -and $replaceId -and ([string]$existing.Id -eq $replaceId)
+        if (-not $ours -or ($clean -and -not $replacing)) {
             throw "A VM named '$name' already exists. Choose another name in Settings, or remove that VM in Hyper-V Manager."
         }
-        Say "Removing '$name', left behind by an earlier build that did not finish."
+        if ($replacing) {
+            Say "Removing '$name' and its checkpoints, to build it again."
+        } else {
+            Say "Removing '$name', left behind by an earlier build that did not finish."
+        }
         Stop-VM -VM $existing -TurnOff -Force -ErrorAction SilentlyContinue
         Remove-VM -VM $existing -Force
+        $replaced = $replacing
     }
     if (Test-Path -LiteralPath $vmFolder) {
         if (-not (Test-Path -LiteralPath $buildMarker)) {
@@ -394,8 +415,9 @@ try {
     } elseif (Test-Path -LiteralPath $buildMarker) {
         Remove-Item -LiteralPath $vmFolder -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Send-Result ([ordered]@{ ok = $false; message = $message })
+    Send-Result ([ordered]@{ ok = $false; replaced = $replaced; message = $message })
     exit 1
 } finally {
     if ($isoMountedHere) { Dismount-DiskImage -ImagePath $media -ErrorAction SilentlyContinue | Out-Null }
+    if ($mutex) { try { $mutex.ReleaseMutex() } catch { } }
 }

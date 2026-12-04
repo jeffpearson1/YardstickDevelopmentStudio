@@ -69,6 +69,20 @@ function Restore-Clean($Vm, $Snapshot) {
     Restore-VMSnapshot -VMSnapshot $Snapshot -Confirm:$false
 }
 
+function Get-Clean($Vm) {
+    $clean = Get-VMSnapshot -VM $Vm -Name $checkpointName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $clean) {
+        # A save that was interrupted between removing the old checkpoint and renaming the new one.
+        $fresh = Get-VMSnapshot -VM $Vm -Name "$checkpointName-new" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($fresh) {
+            Say "Finishing an interrupted save of '$checkpointName'."
+            $fresh | Rename-VMSnapshot -NewName $checkpointName
+            $clean = Get-VMSnapshot -VM $Vm -Name $checkpointName | Select-Object -First 1
+        }
+    }
+    $clean
+}
+
 $name = [string]$in.name
 $staging = [string]$in.stagingDir
 $vm = $null
@@ -95,7 +109,7 @@ try {
     $vm = Get-VM -Name $name -ErrorAction SilentlyContinue
     if (-not $vm) { throw "The test VM '$name' was not found. Build it again in Settings > Test machine." }
     if ([string]$vm.Notes -notlike "*$marker*") { throw "The VM '$name' was not built by the Studio, so it is not used for tests." }
-    $clean = Get-VMSnapshot -VM $vm -Name $checkpointName -ErrorAction SilentlyContinue | Select-Object -First 1
+    $clean = Get-Clean $vm
     if (-not $clean) { throw "The VM '$name' has no '$checkpointName' checkpoint. Build it again in Settings > Test machine." }
     $credential = Import-Clixml -LiteralPath ([string]$in.credentialPath)
 
@@ -178,6 +192,7 @@ try {
         Start-Sleep -Seconds 30
         # The new one first, so there is never a moment without a clean checkpoint.
         $fresh = "$checkpointName-new"
+        Get-VMSnapshot -VM $vm -Name $fresh -ErrorAction SilentlyContinue | Remove-VMSnapshot
         Checkpoint-VM -VM $vm -SnapshotName $fresh
         Remove-VMSnapshot -VMSnapshot $clean
         Get-VMSnapshot -VM $vm -Name $fresh | Rename-VMSnapshot -NewName $checkpointName

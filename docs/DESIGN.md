@@ -305,11 +305,13 @@ repair attempt, user-scope recipes continue, and *Retry elevation* asks again. A
 badge and a line above the run's progress show the session state; batch items show which
 step is running and, once done, whether the live test ran elevated.
 
-The worker accepts four requests over its pipe: run an install test for one recipe
-file, build the test VM, run a live test in it (both under *Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
+The worker accepts five requests over its pipe: run an install test for one recipe
+file, build (or rebuild) the test VM, install its Windows updates, run a live test in it (all under
+*Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
 folder lists, accepts only `pwsh.exe`/`powershell.exe`, refuses `-Force`, and rebuilds the
 command itself through `harness::build`, so the core's production and path refusals still
-apply. For a VM build or VM test it checks the request again (`vm::test_input` for a test) and
+apply. For a VM build, update or test it checks the request again (`vm::test_input` for a test,
+`vm::check_replace_id` for a rebuild's VM id) and
 runs the script embedded in its own executable. It never runs a command line it is sent. Two one-way pipes are used because
 synchronous reads and writes on a single handle serialise. Both pipes allow one instance
 (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local clients only. The Studio checks the client's
@@ -361,7 +363,7 @@ the user provides (an ISO; the Studio never downloads Windows), kept up to date,
   the ISO, and whether the NAT network overlaps an address this computer already uses. It never
   calls a Hyper-V cmdlet and changes nothing.
 
-**Building the VM.** *Build the VM…* (offered while no VM is recorded) opens a confirmation that
+**Building the VM.** *Build the VM…* (offered while no VM is recorded; *Rebuild…* replaces it, below) opens a confirmation that
 lists the VM, the edition, the folder and the switch and NAT network it adds, and asks the user
 to acknowledge the change to this computer. Confirming starts the elevated session (one UAC
 prompt); `views::vm::poll` then sends the worker a `VmBuild` request. A pending or running build
@@ -404,6 +406,14 @@ Restoring a Standard checkpoint taken while running leaves the VM *Saved* (verif
 Known trade-offs: the guest signs in automatically and its autologon password sits in its own
 registry, which is acceptable for an isolated, disposable test machine; a build cancelled mid-way
 may leave the ISO mounted.
+
+**Rebuilding.** Once a VM is recorded, *Rebuild…* opens the same confirmation, which says it
+first removes the VM with all its checkpoints (failed-test ones included). The `VmBuild`
+request then carries the recorded Hyper-V id (`replaceId`; the Studio and the worker both refuse
+anything but a GUID). The script removes a VM that has `YDS-Clean` only when it carries the
+Studio's note *and* has that id; another VM of the same name is still refused. A rebuild that
+fails after removing the VM says `"replaced": true`, and the Studio forgets its record. The build
+takes the same per-VM mutex as tests and updates, so it never removes a VM in use.
 
 **Running a live test in the VM.** The automatic checks' live step goes to the VM when
 `views::vm::live_target` says so: the run's own choice (`workflow::Options::vm`, set by the
@@ -450,6 +460,33 @@ for the VM, and greys out `-Force`, which the worker refuses there. A VM test it
 UAC prompt is up waits in `BenchState::vm_pending` and starts when the session is ready, or
 fails the step if elevation is declined; a pending or running Test tab live test keeps the
 session open.
+
+**Updating the VM.** Builds turn the guest's automatic updates off by policy (`NoAutoUpdate`),
+so the clean checkpoint stays fixed between updates the user starts. Once the checkpoint is older
+than the reminder setting, the Test machine card says updates are due and both live-test consent
+dialogs add a note under the VM box. *Install updates now* (offered while the VM is ready) starts
+the elevated session and sends a `VmUpdate` request (the VM settings; only the name is used).
+The worker runs the embedded `vm/update.ps1` from a per-job folder in its locked folder, which:
+
+1. takes the per-VM mutex (tests wait for an update and the reverse), checks the Studio's note,
+   restores `YDS-Clean`, starts the VM and sets its clock;
+2. in rounds (at most 8, each up to 3 hours): writes a round script to `C:\YDS\Update` in the
+   guest and runs it as SYSTEM from a scheduled task, because Windows Update's COM API refuses to
+   download or install for a remote session such as PowerShell Direct. The round searches
+   `IsInstalled=0 and IsHidden=0 and Type='Software'` (quality, security, .NET and Defender
+   definition updates; not drivers), skips updates that ask for input, accepts EULAs, downloads,
+   installs and writes its log and a `result.json`. The host streams the log into the job every
+   10 seconds. A round that needs a restart restarts the guest and waits (up to 45 minutes) for a
+   new boot time over PowerShell Direct. It stops when a search finds nothing, and fails when a
+   round installs nothing and needs no restart;
+3. removes the task and folder, reads the guest's build, lets Windows settle for a minute and
+   saves `YDS-Clean` again (the new checkpoint first), printing `YDS-CHECKPOINT <unix>` and
+   `YDS-RESULT {ok, vmId, checkpointUnix, osBuild, installed, failed[]}`;
+4. always restores `YDS-Clean` at the end. A failure leaves the old checkpoint untouched.
+
+`views::vm::update_finished` applies the result to `VmState` only when its `vmId` is the recorded
+one. Both scripts finish a checkpoint save that was interrupted between removing the old
+`YDS-Clean` and renaming `YDS-Clean-new`.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

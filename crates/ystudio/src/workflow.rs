@@ -339,7 +339,12 @@ pub fn task_id(task: &AgentTask) -> Option<String> {
 /// Returns whether this run's live tests go to the VM.
 fn vm_choice(app: &mut StudioApp, ui: &mut egui::Ui) -> bool {
     let ready = crate::views::vm::ready(app);
-    crate::views::vm::choice_checkbox(ui, &app.settings.vm, ready, &mut app.workflow.options.vm, "Run live tests in the test VM")
+    let due = crate::views::vm::updates_due(app);
+    let in_vm = crate::views::vm::choice_checkbox(ui, &app.settings.vm, ready, &mut app.workflow.options.vm, "Run live tests in the test VM");
+    if in_vm {
+        crate::views::vm::due_note(ui, due);
+    }
+    in_vm
 }
 
 pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {

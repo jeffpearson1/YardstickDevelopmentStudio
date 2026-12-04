@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, Ui};
-use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, VmState, iso::Edition};
+use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, UpdateResult, VmState, iso::Edition};
 
 use super::settings::{GROUP_GAP, form_row};
 use crate::app::{JobKind, StudioApp};
@@ -21,9 +21,9 @@ pub struct VmUiState {
     state_path: PathBuf,
     /// The build confirmation, while it is open: whether its box is ticked.
     build_modal: Option<bool>,
-    /// A confirmed build waiting for the elevated session.
-    pending_build: bool,
-    /// The most recent build job.
+    /// A confirmed build or update waiting for the elevated session.
+    pending: Option<Pending>,
+    /// The most recent build or update job.
     pub build_job: Option<u64>,
     /// The editions in the chosen ISO, read once per path.
     editions: Option<(PathBuf, Result<Vec<Edition>, String>)>,
@@ -34,8 +34,16 @@ impl Default for VmUiState {
         let state_path = VmState::default_path();
         // Tests never read this computer's real record.
         let state = if cfg!(test) { None } else { VmState::load_from(&state_path) };
-        Self { check: CheckState::Idle, state, state_path, build_modal: None, pending_build: false, build_job: None, editions: None }
+        Self { check: CheckState::Idle, state, state_path, build_modal: None, pending: None, build_job: None, editions: None }
     }
+}
+
+/// What a confirmed VM job will do once the elevated session is up.
+#[derive(Debug, Clone, PartialEq)]
+enum Pending {
+    /// A build; a rebuild names the recorded VM's id, which it replaces.
+    Build { replace_id: Option<String> },
+    Update,
 }
 
 impl VmUiState {
@@ -90,9 +98,34 @@ pub fn checkpoint_saved(app: &mut StudioApp, unix: u64) {
     }
 }
 
-/// A build is waiting for elevation or running, so the elevated session must stay.
-pub fn building(app: &StudioApp) -> bool {
-    app.vm_ui.pending_build || app.job_running(|k| matches!(k, JobKind::VmBuild))
+/// A build or update is waiting for elevation or running, so the elevated session must stay.
+pub fn busy(app: &StudioApp) -> bool {
+    app.vm_ui.pending.is_some() || app.job_running(|k| matches!(k, JobKind::VmBuild | JobKind::VmUpdate))
+}
+
+/// What the busy VM job is doing, for the elevated session's status: "building" or "updating".
+pub fn busy_doing(app: &StudioApp) -> &'static str {
+    if matches!(app.vm_ui.pending, Some(Pending::Update)) || app.job_running(|k| matches!(k, JobKind::VmUpdate)) { "updating" } else { "building" }
+}
+
+/// The ready VM's clean checkpoint is older than the reminder setting: its age in days.
+pub fn updates_due(app: &StudioApp) -> Option<u64> {
+    let state = app.vm_ui.state.as_ref().filter(|s| s.ready(&app.settings.vm))?;
+    let now = SystemTime::now();
+    state.stale(&app.settings.vm, now).then(|| state.age_days(now))
+}
+
+/// The consent dialogs' reminder under the VM box, when the VM's updates are due.
+pub fn due_note(ui: &mut Ui, due: Option<u64>) {
+    if let Some(days) = due {
+        ui.label(
+            RichText::new(format!(
+                "The VM's clean checkpoint is {days} days old, so it lacks recent Windows updates. Install them in Settings > Test machine."
+            ))
+            .small()
+            .color(theme::amber()),
+        );
+    }
 }
 
 #[derive(Default)]
@@ -140,7 +173,7 @@ fn status_row(app: &mut StudioApp, ui: &mut Ui) {
             };
             ui.label(RichText::new(format!("Clean checkpoint taken {} UTC ({age}).", state.checkpoint_time())).small().weak());
             if state.stale(&settings, now) {
-                ui.label(RichText::new("Its updates are due: the checkpoint is older than your reminder setting.").small().color(theme::amber()));
+                ui.label(RichText::new("Its updates are due: the checkpoint is older than your reminder setting. Install them below.").small().color(theme::amber()));
             }
         }
         Some(state) if !state.vm_name.eq_ignore_ascii_case(&settings.name) => {
@@ -150,31 +183,48 @@ fn status_row(app: &mut StudioApp, ui: &mut Ui) {
             );
         }
         Some(_) => {
-            ui.label(RichText::new("Built, but it has no clean checkpoint yet. Live tests run on this computer.").color(theme::amber()));
+            ui.label(RichText::new("Built, but it has no clean checkpoint. Rebuild it to use it. Live tests run on this computer.").color(theme::amber()));
         }
         None => {
             ui.label("Not built yet. Live tests run on this computer.");
         }
     });
-    if app.vm_ui.state.is_none() {
-        build_row(app, ui);
-    }
+    actions_row(app, ui);
 }
 
-fn build_row(app: &mut StudioApp, ui: &mut Ui) {
+/// Build, or once built: install updates and rebuild.
+fn actions_row(app: &mut StudioApp, ui: &mut Ui) {
     let problems = app.settings.vm.problems();
-    let busy = building(app);
-    let mut open = false;
+    let busy = busy(app);
+    let built = app.vm_ui.state.is_some();
+    let ready = ready(app);
+    let doing = busy_doing(app);
+    let (mut open, mut update) = (false, false);
     form_row(ui, "", None, |ui| {
         ui.horizontal(|ui| {
-            let r = ui
-                .add_enabled(problems.is_empty() && !busy, egui::Button::new("\u{E710}  Build the VM\u{2026}"))
-                .on_hover_text("Creates the VM from your ISO, sets Windows up in it and saves the clean checkpoint. Asks for administrator approval once.");
-            let r = if busy { r.on_disabled_hover_text("A build is under way.") } else { r.on_disabled_hover_text("Fix the settings marked below first.") };
-            open = r.clicked();
-            if app.vm_ui.pending_build {
+            let busy_why = format!("The VM is {doing}.");
+            if built {
+                let r = ui
+                    .add_enabled(ready && !busy, egui::Button::new("\u{E895}  Install updates now"))
+                    .on_hover_text(
+                        "Starts the VM from its clean checkpoint, installs Windows updates (restarting it as often as they need), then saves \
+                         the clean checkpoint again. Asks for administrator approval once. Tests wait while it runs.",
+                    );
+                update = if busy { r.on_disabled_hover_text(&busy_why) } else { r.on_disabled_hover_text("The VM has no clean checkpoint to update. Rebuild it.") }.clicked();
+            }
+            let label = if built { "\u{E72C}  Rebuild\u{2026}" } else { "\u{E710}  Build the VM\u{2026}" };
+            let r = ui.add_enabled(problems.is_empty() && !busy, egui::Button::new(label)).on_hover_text(if built {
+                "Removes the VM and its checkpoints, then builds it again from your ISO. Asks for administrator approval once."
+            } else {
+                "Creates the VM from your ISO, sets Windows up in it and saves the clean checkpoint. Asks for administrator approval once."
+            });
+            open = if busy { r.on_disabled_hover_text(&busy_why) } else { r.on_disabled_hover_text("Fix the settings marked below first.") }.clicked();
+            if app.vm_ui.pending.is_some() {
                 ui.spinner();
                 ui.label("Waiting for administrator approval\u{2026}");
+            } else if busy && doing == "updating" {
+                ui.spinner();
+                ui.label("Installing updates in the VM. It can take an hour or more; its progress is in the console.");
             } else if busy {
                 ui.spinner();
                 ui.label("Building the VM. It takes 20 to 40 minutes; its progress is in the console.");
@@ -184,6 +234,10 @@ fn build_row(app: &mut StudioApp, ui: &mut Ui) {
     if open {
         app.vm_ui.build_modal = Some(false);
     }
+    if update {
+        app.vm_ui.pending = Some(Pending::Update);
+        crate::elevation::begin(app);
+    }
 }
 
 /// The build confirmation. Building adds a switch and a NAT network to this
@@ -191,11 +245,22 @@ fn build_row(app: &mut StudioApp, ui: &mut Ui) {
 pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
     let Some(mut ack) = app.vm_ui.build_modal else { return };
     let s = app.settings.vm.clone();
+    // A rebuild replaces the recorded VM, matched by its Hyper-V id.
+    let replace_id = app.vm_ui.state.as_ref().map(|st| st.vm_id.clone()).filter(|id| !id.is_empty());
     let (mut start, mut cancel) = (false, false);
     egui::Modal::new(egui::Id::unique("vm-build-modal")).show(ctx, |ui| {
         ui.set_max_width(580.0);
-        ui.label(RichText::new("Build the test VM").heading());
+        ui.label(RichText::new(if replace_id.is_some() { "Rebuild the test VM" } else { "Build the test VM" }).heading());
         ui.label("The Studio builds a Windows 11 virtual machine for live install tests. Windows asks for administrator approval once.");
+        if replace_id.is_some() {
+            ui.label(
+                RichText::new(format!(
+                    "This first removes '{}' with all its checkpoints, including any kept from failed tests. Live tests run on this computer until the new VM is ready.",
+                    s.name
+                ))
+                .color(theme::amber()),
+            );
+        }
         ui.add_space(6.0);
         let media = s.media.as_ref().and_then(|m| m.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         egui::Grid::new("vm-build-grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
@@ -203,7 +268,7 @@ pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
                 ("VM", format!("{}: {} processors, {} GB memory, up to {} GB disk", s.name, s.cpus, s.memory_gb, s.disk_gb)),
                 ("Windows", format!("{} from {media}", s.edition)),
                 ("Kept in", s.folder.join(&s.name).display().to_string()),
-                ("Network", format!("A new internal switch '{}' with NAT on {}", s.switch_name, s.nat_prefix)),
+                ("Network", if replace_id.is_some() { format!("The internal switch '{}' with NAT on {}, kept as it is", s.switch_name, s.nat_prefix) } else { format!("A new internal switch '{}' with NAT on {}", s.switch_name, s.nat_prefix) }),
                 ("Takes", "20 to 40 minutes. You can keep working meanwhile.".to_string()),
             ] {
                 ui.label(label);
@@ -222,9 +287,10 @@ pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
             .weak(),
         );
         ui.separator();
-        ui.checkbox(&mut ack, format!("I understand this adds the switch '{}' and a NAT network to this computer.", s.switch_name));
+        let understood = if replace_id.is_some() { format!("I understand this removes '{}' and all its checkpoints first.", s.name) } else { format!("I understand this adds the switch '{}' and a NAT network to this computer.", s.switch_name) };
+        ui.checkbox(&mut ack, understood);
         ui.horizontal(|ui| {
-            start = theme::primary(ui, ack, "Build").clicked();
+            start = theme::primary(ui, ack, if replace_id.is_some() { "Rebuild" } else { "Build" }).clicked();
             cancel = ui.button("Cancel").clicked();
         });
     });
@@ -234,30 +300,34 @@ pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
     }
     if start && ack {
         app.vm_ui.build_modal = None;
-        app.vm_ui.pending_build = true;
+        app.vm_ui.pending = Some(Pending::Build { replace_id });
         crate::elevation::begin(app);
     }
 }
 
-/// Starts a confirmed build once the elevated session is up.
+/// Starts a confirmed build or update once the elevated session is up.
 pub fn poll(app: &mut StudioApp) {
-    if !app.vm_ui.pending_build {
-        return;
-    }
+    let Some(pending) = app.vm_ui.pending.clone() else { return };
+    let what = if pending == Pending::Update { "updated" } else { "built" };
     use crate::elevation::State;
     let started = match &app.elevation {
         State::Waiting { .. } => return,
-        State::Off => Err("The elevated session closed before the build started.".to_string()),
+        State::Off => Err(format!("The elevated session closed before the VM was {what}.")),
         State::Unavailable(reason) => Err(reason.clone()),
-        State::Ready { session, .. } => session.vm_build(&app.settings.vm, Some(app.waker.clone())).map_err(|e| format!("{e:#}")),
+        State::Ready { session, .. } => match &pending {
+            Pending::Build { replace_id } => session.vm_build(&app.settings.vm, replace_id.as_deref(), Some(app.waker.clone())),
+            Pending::Update => session.vm_update(&app.settings.vm, Some(app.waker.clone())),
+        }
+        .map_err(|e| format!("{e:#}")),
     };
-    app.vm_ui.pending_build = false;
+    app.vm_ui.pending = None;
     match started {
         Ok(proc) => {
-            let id = app.add_job(proc, JobKind::VmBuild);
+            let kind = if pending == Pending::Update { JobKind::VmUpdate } else { JobKind::VmBuild };
+            let id = app.add_job(proc, kind);
             app.vm_ui.build_job = Some(id);
         }
-        Err(why) => app.error(format!("The test VM was not built: {why}")),
+        Err(why) => app.error(format!("The test VM was not {what}: {why}")),
     }
 }
 
@@ -282,8 +352,47 @@ pub fn build_finished(app: &mut StudioApp, id: u64) {
         }
         None if cancelled => app.error("The VM build was cancelled. The next build removes what it left behind."),
         None => {
-            let why = result.map(|r| r.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "it stopped without a result; its output is in the console".into());
+            let r = result.unwrap_or_default();
+            if r.replaced {
+                // The rebuild removed the old VM before it failed, so there is no VM to record.
+                app.vm_ui.state = None;
+                let _ = std::fs::remove_file(&app.vm_ui.state_path);
+            }
+            let why = Some(r.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "it stopped without a result; its output is in the console".into());
             app.error(format!("The test VM was not built: {why}"));
+        }
+    }
+}
+
+/// An update ended: record its new checkpoint, or say why it did not save one.
+pub fn update_finished(app: &mut StudioApp, id: u64) {
+    let Some(job) = app.job(id) else { return };
+    let result = UpdateResult::from_lines(job.proc.lines.iter().map(|l| l.text.as_str()));
+    let cancelled = job.proc.cancelled;
+    let name = app.settings.vm.name.clone();
+    let next = result.as_ref().zip(app.vm_ui.state.as_ref()).and_then(|(r, s)| r.apply(s));
+    match (next, result) {
+        (Some(state), Some(r)) => {
+            if let Err(e) = state.save_to(&app.vm_ui.state_path) {
+                app.error(format!("The VM was updated, but its record could not be saved: {e:#}"));
+            }
+            let build = state.os_build.clone();
+            app.vm_ui.state = Some(state);
+            let mut note = match r.installed {
+                0 => format!("{name} was already up to date (build {build}). Its clean checkpoint was saved again."),
+                1 => format!("{name} installed 1 update and is at build {build}."),
+                n => format!("{name} installed {n} updates and is at build {build}."),
+            };
+            if !r.failed.is_empty() {
+                note += &format!(" {} did not install; the console lists them.", r.failed.len());
+            }
+            app.notify(note);
+        }
+        _ if cancelled => app.error("The VM update was cancelled. Its clean checkpoint is as it was; the next test restores the VM to it."),
+        (None, Some(r)) if r.ok => app.error("The VM update finished for a VM other than the one the Studio recorded. Rebuild the VM."),
+        (_, r) => {
+            let why = r.map(|r| r.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "it stopped without a result; its output is in the console".into());
+            app.error(format!("The test VM was not updated: {why} Its clean checkpoint is as it was."));
         }
     }
 }
@@ -645,8 +754,12 @@ mod tests {
         app.vm_ui.build_modal = Some(false);
         render(&mut app, "vm-build-modal", 1400, 1000);
         // Unticked: nothing starts, the dialog stays.
-        assert!(app.vm_ui.build_modal.is_some() && !app.vm_ui.pending_build);
+        assert!(app.vm_ui.build_modal.is_some() && app.vm_ui.pending.is_none());
         assert!(matches!(app.elevation, crate::elevation::State::Off));
+        // Once built, the same dialog is a rebuild that names the recorded VM.
+        app.vm_ui.state = Some(built(0));
+        render(&mut app, "vm-rebuild-modal", 1400, 1000);
+        assert!(app.vm_ui.pending.is_none());
     }
 
     #[test]
@@ -655,42 +768,88 @@ mod tests {
         let (dir, mut app) = fake_app();
         app.vm_ui = VmUiState::with_state_for_tests(None, dir.path());
         usable(&mut app, dir.path());
-        app.vm_ui.pending_build = true;
-        assert!(super::building(&app), "a pending build keeps the elevated session");
+        app.vm_ui.pending = Some(super::Pending::Build { replace_id: None });
+        assert!(super::busy(&app), "a pending build keeps the elevated session");
         // The UAC prompt is still up: keep waiting.
         let (_tx, rx) = std::sync::mpsc::channel();
         app.elevation = State::Waiting { rx, since: std::time::Instant::now() };
         super::poll(&mut app);
-        assert!(app.vm_ui.pending_build);
+        assert!(app.vm_ui.pending.is_some());
         // Declined: the build is dropped with the reason, and no job starts.
         app.elevation = State::Unavailable("The UAC prompt was declined.".into());
         super::poll(&mut app);
-        assert!(!app.vm_ui.pending_build && app.jobs.is_empty());
+        assert!(app.vm_ui.pending.is_none() && app.jobs.is_empty());
         assert!(app.status.error && app.status.text.contains("declined"), "{}", app.status.text);
-        assert!(!super::building(&app));
+        assert!(!super::busy(&app));
+        // So does an update, named as one.
+        app.vm_ui.pending = Some(super::Pending::Update);
+        assert_eq!(super::busy_doing(&app), "updating");
+        super::poll(&mut app);
+        assert!(app.status.text.contains("was not updated"), "{}", app.status.text);
+    }
+
+    /// Runs a fake VM job of `kind` to its end with these output lines.
+    fn finish(app: &mut crate::app::StudioApp, dir: &std::path::Path, kind: super::JobKind, lines: &[&str], cancel: bool) {
+        use ystudio_core::process::{ProcessSpec, RunningProcess, Stream};
+        let update = matches!(kind, super::JobKind::VmUpdate);
+        let (proc, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", dir), "elevated", None, Box::new(|| {}));
+        let id = app.add_job(proc, kind);
+        for l in lines {
+            feed.line(Stream::Stdout, l.to_string());
+        }
+        if cancel {
+            app.job_mut(id).unwrap().proc.cancel();
+        }
+        feed.exited(Some(if lines.iter().any(|l| l.contains(r#""ok":true"#)) { 0 } else { 1 }));
+        let job = app.job_mut(id).unwrap();
+        while job.proc.is_running() {
+            job.proc.poll();
+        }
+        if update { super::update_finished(app, id) } else { super::build_finished(app, id) }
+    }
+
+    #[test]
+    fn a_failed_rebuild_that_removed_the_vm_forgets_it() {
+        let (dir, mut app) = fake_app();
+        app.vm_ui = VmUiState::with_state_for_tests(Some(built(0)), dir.path());
+        app.vm_ui.state.as_ref().unwrap().save_to(&dir.path().join("vm-state.json")).unwrap();
+        // Failed before removing it: the VM is still there and still recorded.
+        finish(&mut app, dir.path(), super::JobKind::VmBuild, &[r#"YDS-RESULT {"ok":false,"message":"ISO missing"}"#], false);
+        assert!(app.vm_ui.state.is_some());
+        finish(&mut app, dir.path(), super::JobKind::VmBuild, &[r#"YDS-RESULT {"ok":false,"replaced":true,"message":"DISM failed"}"#], false);
+        assert!(app.vm_ui.state.is_none() && !dir.path().join("vm-state.json").exists());
+        assert!(app.status.error && app.status.text.contains("DISM failed"), "{}", app.status.text);
+    }
+
+    #[test]
+    fn a_finished_update_moves_the_checkpoint_or_leaves_it() {
+        let (dir, mut app) = fake_app();
+        let old = built(30);
+        app.vm_ui = VmUiState::with_state_for_tests(Some(old.clone()), dir.path());
+        assert_eq!(super::updates_due(&app), Some(30), "past the 7-day reminder");
+
+        finish(&mut app, dir.path(), super::JobKind::VmUpdate, &[r#"YDS-RESULT {"ok":false,"vmId":"0b7e","message":"no network"}"#], false);
+        assert_eq!(app.vm_ui.state.as_ref(), Some(&old));
+        assert!(app.status.error && app.status.text.contains("no network") && app.status.text.contains("as it was"), "{}", app.status.text);
+
+        finish(&mut app, dir.path(), super::JobKind::VmUpdate, &["[10:00:00] Round 1"], true);
+        assert!(app.status.text.contains("cancelled"), "{}", app.status.text);
+
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let done = format!(r#"YDS-RESULT {{"ok":true,"vmId":"{}","checkpointUnix":{unix},"osBuild":"26200.9999","installed":4,"failed":["KB5 (result 4)"]}}"#, old.vm_id);
+        finish(&mut app, dir.path(), super::JobKind::VmUpdate, &[&done], false);
+        let state = app.vm_ui.state.clone().unwrap();
+        assert_eq!((state.checkpoint_unix, state.os_build.as_str()), (unix, "26200.9999"));
+        assert_eq!(VmState::load_from(&dir.path().join("vm-state.json")), Some(state));
+        assert!(!app.status.error && app.status.text.contains("installed 4 updates") && app.status.text.contains("1 did not install"), "{}", app.status.text);
+        assert_eq!(super::updates_due(&app), None);
     }
 
     #[test]
     fn a_finished_build_records_the_vm_or_says_why_not() {
-        use ystudio_core::process::{ProcessSpec, RunningProcess, Stream};
         let (dir, mut app) = fake_app();
         app.vm_ui = VmUiState::with_state_for_tests(None, dir.path());
-        let finish = |app: &mut crate::app::StudioApp, lines: &[&str], cancel: bool| {
-            let (proc, feed) = RunningProcess::remote(ProcessSpec::new("build", "powershell.exe", dir.path()), "elevated", None, Box::new(|| {}));
-            let id = app.add_job(proc, super::JobKind::VmBuild);
-            for l in lines {
-                feed.line(Stream::Stdout, l.to_string());
-            }
-            if cancel {
-                app.job_mut(id).unwrap().proc.cancel();
-            }
-            feed.exited(Some(if lines.iter().any(|l| l.contains(r#""ok":true"#)) { 0 } else { 1 }));
-            let job = app.job_mut(id).unwrap();
-            while job.proc.is_running() {
-                job.proc.poll();
-            }
-            super::build_finished(app, id);
-        };
+        let finish = |app: &mut crate::app::StudioApp, lines: &[&str], cancel: bool| finish(app, dir.path(), super::JobKind::VmBuild, lines, cancel);
 
         finish(&mut app, &["[10:00:00] FAILED: no edition", r#"YDS-RESULT {"ok":false,"message":"The media has no 'Windows 11 Enterprise' image."}"#], false);
         assert!(app.status.error && app.status.text.contains("has no 'Windows 11 Enterprise'"), "{}", app.status.text);

@@ -86,7 +86,7 @@ pub fn poll(app: &mut StudioApp) {
 fn in_use(app: &StudioApp) -> bool {
     crate::workflow::busy(app)
         || !app.batch.queue.is_empty()
-        || crate::views::vm::building(app)
+        || crate::views::vm::busy(app)
         // The Test tab's live test, waiting for the session or running in the VM through it.
         || app.bench.vm_pending.is_some()
         || app.job_running(|k| matches!(k, crate::app::JobKind::Harness { step: crate::app::Step::Live, .. }))
@@ -143,11 +143,14 @@ pub fn badge(app: &StudioApp, ui: &mut Ui) {
             theme::amber(),
             "Approve the UAC prompt for Yardstick Development Studio to run this run's system-context live tests.".to_string(),
         ),
-        State::Ready { session, since, .. } if crate::views::vm::building(app) => (
-            "Elevated session · building the test VM".to_string(),
-            theme::blue(),
-            format!("A hidden elevated worker (PID {}) started {} ago is building the test VM. It closes when the build ends.", session.worker_pid, fmt_duration(since.elapsed())),
-        ),
+        State::Ready { session, since, .. } if crate::views::vm::busy(app) => {
+            let doing = crate::views::vm::busy_doing(app);
+            (
+                format!("Elevated session · {doing} the test VM"),
+                theme::blue(),
+                format!("A hidden elevated worker (PID {}) started {} ago is {doing} the test VM. It closes when that ends.", session.worker_pid, fmt_duration(since.elapsed())),
+            )
+        }
         State::Ready { session, since, tests } => (
             format!("Elevated session · {tests} live test(s)"),
             theme::blue(),

@@ -157,6 +157,8 @@ pub enum JobKind {
     VmCheck { result: PathBuf },
     /// Building the test VM in the elevated worker; its result is its last output line.
     VmBuild,
+    /// Installing Windows updates in the test VM in the elevated worker; its result is its last output line.
+    VmUpdate,
     /// A real Yardstick run of one recipe on the tenant. `dir` holds the staged
     /// overrides to put back when it ends; `result` is the report it writes.
     TenantRun { recipe_id: String, dir: PathBuf, result: PathBuf },
@@ -1503,6 +1505,7 @@ impl StudioApp {
             JobKind::TenantCheck { result } => views::tenant::check_finished(self, ok, &result),
             JobKind::VmCheck { result } => views::vm::check_finished(self, ok, &result),
             JobKind::VmBuild => views::vm::build_finished(self, id),
+            JobKind::VmUpdate => views::vm::update_finished(self, id),
             JobKind::TenantRun { recipe_id, dir, result } => views::tenant::run_finished(self, &recipe_id, &dir, &result, ok, started),
             JobKind::TenantRemove { recipe_id, result } => views::tenant::remove_finished(self, &recipe_id, ok, &result),
             JobKind::PluginStep { plugin, dir, step, result, purpose, .. } => {

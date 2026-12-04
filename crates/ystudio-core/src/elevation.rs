@@ -49,7 +49,15 @@ enum Request {
         options: InstallTestOptions,
     },
     /// Builds the test VM from these settings with the embedded build script.
+    /// A rebuild names the recorded VM's id, which the script may replace.
     VmBuild {
+        job: u64,
+        settings: VmSettings,
+        #[serde(default)]
+        replace_id: Option<String>,
+    },
+    /// Installs Windows updates in the test VM and saves its clean checkpoint again.
+    VmUpdate {
         job: u64,
         settings: VmSettings,
     },
@@ -146,15 +154,33 @@ impl Session {
 
     /// Builds the test VM in the worker. The caller must have the user's
     /// confirmation; the worker checks the settings again.
-    pub fn vm_build(&self, settings: &VmSettings, waker: Option<Waker>) -> Result<RunningProcess> {
+    /// `replace_id` is the recorded VM's id for a rebuild.
+    pub fn vm_build(&self, settings: &VmSettings, replace_id: Option<&str>, waker: Option<Waker>) -> Result<RunningProcess> {
         if !self.alive() {
             bail!("The elevated session has ended.");
         }
         vm::ensure_usable(settings, "build the test VM")?;
+        if let Some(id) = replace_id {
+            vm::check_replace_id(id)?;
+        }
         // For the console only: the worker builds the real command.
         let spec = ProcessSpec::new(format!("Build test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded build script)");
         let settings = settings.clone();
-        self.start(spec, waker, |job| Request::VmBuild { job, settings })
+        let replace_id = replace_id.map(str::to_string);
+        self.start(spec, waker, |job| Request::VmBuild { job, settings, replace_id })
+    }
+
+    /// Installs Windows updates in the test VM and saves its clean checkpoint
+    /// again. The caller must have the user's go-ahead.
+    pub fn vm_update(&self, settings: &VmSettings, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        vm::ensure_named(settings, "update the test VM")?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Update test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded update script)");
+        let settings = settings.clone();
+        self.start(spec, waker, |job| Request::VmUpdate { job, settings })
     }
 
     /// Runs a live install test in the test VM. Consent is the caller's, as for
@@ -314,8 +340,11 @@ pub fn serve(base: &str, studio_pid: u32) -> Result<()> {
                 let prepared = prepare(&workspace, &production_paths, &trusted_dev_paths, &pwsh, &recipe, options).map(|spec| (spec, None));
                 connected &= launch(&mut jobs, &mut replies, job, prepared);
             }
-            Ok(Request::VmBuild { job, settings }) => {
-                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_build(&settings, job));
+            Ok(Request::VmBuild { job, settings, replace_id }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_build(&settings, replace_id.as_deref(), job));
+            }
+            Ok(Request::VmUpdate { job, settings }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_update(&settings, job));
             }
             Ok(Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings }) => {
                 let prepared = prepare_vm_test(&workspace, &production_paths, &trusted_dev_paths, &recipe, &options, &settings, job);
@@ -408,13 +437,27 @@ fn prepare(workspace: &Path, production: &[PathBuf], trusted: &[PathBuf], pwsh: 
 
 /// The VM build, written into a folder of the worker's own that only SYSTEM and
 /// Administrators can change, so nothing unelevated can swap the script.
-fn prepare_vm_build(settings: &VmSettings, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+fn prepare_vm_build(settings: &VmSettings, replace_id: Option<&str>, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
     vm::ensure_usable(settings, "build the test VM")?;
+    if let Some(id) = replace_id {
+        vm::check_replace_id(id)?;
+    }
     let base = vm::worker_dir();
     vm::secure_dir(&base)?;
     let dir = base.join(format!("build-{}-{job}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let spec = vm::build_spec(settings, &dir, &vm::credential_path(&base, &settings.name))?;
+    let spec = vm::build_spec(settings, &dir, &vm::credential_path(&base, &settings.name), replace_id)?;
+    Ok((spec, Some(dir)))
+}
+
+/// A VM update, written into a folder of the worker's own, like the build.
+fn prepare_vm_update(settings: &VmSettings, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    vm::ensure_named(settings, "update the test VM")?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("update-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::update_spec(settings, &dir, &vm::credential_path(&base, &settings.name))?;
     Ok((spec, Some(dir)))
 }
 
@@ -719,10 +762,30 @@ exit 3
         let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
         let job = session.next_job.fetch_add(1, Ordering::SeqCst);
         session.feeds.lock().unwrap().insert(job, feed);
-        send(&session.requests, &Request::VmBuild { job, settings: VmSettings::default() }).unwrap();
+        send(&session.requests, &Request::VmBuild { job, settings: VmSettings::default(), replace_id: None }).unwrap();
         wait(&mut p, |p| !p.is_running());
         assert!(p.text().contains(REFUSED) && p.text().contains("Choose the Windows 11 ISO"), "{}", p.text());
-        assert!(session.vm_build(&VmSettings::default(), None).is_err(), "the Studio side refuses too");
+        assert!(session.vm_build(&VmSettings::default(), None, None).is_err(), "the Studio side refuses too");
+
+        // A rebuild may only name a VM id, and an update a usable VM name.
+        let iso = d.path().join("win11.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let usable = VmSettings { media: Some(iso), folder: d.path().join("vms"), ..VmSettings::default() };
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmBuild { job, settings: usable.clone(), replace_id: Some("OtherVm".into()) }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("not a Hyper-V VM id"), "{}", p.text());
+        assert!(session.vm_build(&usable, Some("OtherVm"), None).is_err(), "the Studio side refuses too");
+        let unnamed = VmSettings { name: "..".into(), ..VmSettings::default() };
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmUpdate { job, settings: unnamed.clone() }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("Cannot update the test VM"), "{}", p.text());
+        assert!(session.vm_update(&unnamed, None).is_err(), "the Studio side refuses too");
 
         // So does a VM test, sent straight down the pipe.
         let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
@@ -762,7 +825,9 @@ exit 3
 
     #[test]
     fn protocol_round_trips() {
-        let request = Request::VmBuild { job: 3, settings: VmSettings::default() };
+        let request = Request::VmBuild { job: 3, settings: VmSettings::default(), replace_id: Some("0b7e1c2d-3a4b-4c5d-8e9f-0123456789ab".into()) };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmUpdate { job: 5, settings: VmSettings::default() };
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
         let request = Request::VmTest {
             job: 4,

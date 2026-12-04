@@ -350,7 +350,9 @@ fn system32() -> PathBuf {
 /// Builds the elevated command that builds the VM. Only the elevated worker
 /// calls this, with `dir` inside a [`secure_dir`]; the script and its input are
 /// written there. Refuses settings that cannot be used.
-pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Result<ProcessSpec> {
+/// `replace_id` is the recorded VM's Hyper-V id when this is a rebuild: the
+/// script removes that VM (and only that one) first.
+pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path, replace_id: Option<&str>) -> Result<ProcessSpec> {
     ensure_usable(settings, "build the test VM")?;
     let media = settings.media.as_deref().unwrap_or(Path::new(""));
     if !media.is_file() {
@@ -372,6 +374,7 @@ pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Resul
         "switchName": settings.switch_name,
         "natPrefix": settings.nat_prefix.trim(),
         "credentialPath": credential.to_string_lossy(),
+        "replaceId": replace_id.unwrap_or_default(),
     });
     std::fs::write(&input, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", input.display()))?;
     Ok(ProcessSpec::new(format!("Build test VM {}", settings.name), windows_powershell(), dir)
@@ -564,6 +567,8 @@ pub struct BuildResult {
     /// The VM reached the internet through NAT.
     pub online: bool,
     pub activated: bool,
+    /// A failed rebuild had already removed the VM it was replacing.
+    pub replaced: bool,
     /// Why it failed.
     pub message: String,
 }
@@ -585,6 +590,80 @@ impl BuildResult {
             edition: self.edition.clone(),
         })
     }
+}
+
+pub const UPDATE_SCRIPT: &str = include_str!("vm/update.ps1");
+const UPDATE_FILE: &str = "Studio-VmUpdate.ps1";
+
+/// A rebuild's replacement id: a Hyper-V VM id, which is a GUID. Anything
+/// else is refused, so a request cannot point the build at another VM by name.
+pub fn check_replace_id(id: &str) -> Result<()> {
+    let hex = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_hexdigit());
+    let parts: Vec<&str> = id.split('-').collect();
+    let ok = parts.len() == 5 && [8, 4, 4, 4, 12].iter().zip(&parts).all(|(n, p)| hex(p, *n));
+    if !ok {
+        bail!("'{id}' is not a Hyper-V VM id.");
+    }
+    Ok(())
+}
+
+/// Builds the elevated command that installs Windows updates in the VM and
+/// saves its clean checkpoint again. Only the elevated worker calls this, with
+/// `dir` inside a [`secure_dir`].
+pub fn update_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Result<ProcessSpec> {
+    ensure_named(settings, "update the test VM")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let script = dir.join(UPDATE_FILE);
+    let input = dir.join("input.json");
+    std::fs::write(&script, UPDATE_SCRIPT).with_context(|| format!("writing {}", script.display()))?;
+    let payload = serde_json::json!({ "name": settings.name, "credentialPath": credential.to_string_lossy() });
+    std::fs::write(&input, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", input.display()))?;
+    Ok(ProcessSpec::new(format!("Update test VM {}", settings.name), windows_powershell(), dir)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script.to_string_lossy())
+        .args(["-InputPath"])
+        .arg(input.to_string_lossy())
+        .env("NO_COLOR", "1"))
+}
+
+/// What an update reported in its `YDS-RESULT` line.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateResult {
+    pub ok: bool,
+    pub vm_id: String,
+    pub checkpoint_unix: u64,
+    pub os_build: String,
+    /// How many updates it installed.
+    pub installed: u32,
+    /// Updates that did not install, with why.
+    pub failed: Vec<String>,
+    pub message: String,
+}
+
+impl UpdateResult {
+    /// The last `YDS-RESULT` line among a job's output lines, if any.
+    pub fn from_lines<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> Option<Self> {
+        lines.rev().find_map(|l| l.trim().strip_prefix(RESULT_PREFIX.trim_end()).and_then(|j| serde_json::from_str(j.trim()).ok()))
+    }
+
+    /// The VM's record after this update, if it updated the recorded VM.
+    pub fn apply(&self, state: &VmState) -> Option<VmState> {
+        (self.ok && self.checkpoint_unix > 0 && self.vm_id.eq_ignore_ascii_case(&state.vm_id)).then(|| VmState {
+            checkpoint: CLEAN_CHECKPOINT.into(),
+            checkpoint_unix: self.checkpoint_unix,
+            os_build: if self.os_build.is_empty() { state.os_build.clone() } else { self.os_build.clone() },
+            ..state.clone()
+        })
+    }
+}
+
+/// Refuses an action on a built VM when its name cannot be used.
+pub fn ensure_named(settings: &VmSettings, action: &str) -> Result<()> {
+    if let Some(p) = name_problem(&settings.name) {
+        bail!("Cannot {action}: {p}");
+    }
+    Ok(())
 }
 
 /// Refuses an action on the VM when the settings cannot be used.
@@ -734,16 +813,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let credential = d.path().join("cred.xml");
         // Unusable settings and a missing ISO are refused before anything is written.
-        let err = build_spec(&VmSettings::default(), &d.path().join("job"), &credential).unwrap_err();
+        let err = build_spec(&VmSettings::default(), &d.path().join("job"), &credential, None).unwrap_err();
         assert!(err.to_string().starts_with("Cannot build the test VM"), "{err:#}");
         let missing = VmSettings { media: Some(d.path().join("none.iso")), ..usable() };
-        assert!(build_spec(&missing, &d.path().join("job"), &credential).unwrap_err().to_string().contains("was not found"));
+        assert!(build_spec(&missing, &d.path().join("job"), &credential, None).unwrap_err().to_string().contains("was not found"));
         assert!(!d.path().join("job").exists());
 
         let iso = d.path().join("win11.iso");
         std::fs::write(&iso, b"iso").unwrap();
         let settings = VmSettings { media: Some(iso.clone()), name: "Lab_VM".into(), ..usable() };
-        let spec = build_spec(&settings, &d.path().join("job"), &credential).unwrap();
+        let spec = build_spec(&settings, &d.path().join("job"), &credential, Some("0b7e")).unwrap();
         assert!(spec.program.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
         assert!(spec.args.iter().any(|a| a.ends_with("Studio-VmBuild.ps1")));
         assert_eq!(std::fs::read_to_string(d.path().join(r"job\Studio-VmBuild.ps1")).unwrap(), BUILD_SCRIPT);
@@ -754,6 +833,53 @@ mod tests {
         assert_eq!(input["media"], iso.to_string_lossy().as_ref());
         assert_eq!(input["credentialPath"], credential.to_string_lossy().as_ref());
         assert_eq!((input["cpus"].as_u64(), input["diskGb"].as_u64()), (Some(4), Some(80)));
+        assert_eq!(input["replaceId"], "0b7e");
+    }
+
+    #[test]
+    fn only_a_hyper_v_vm_id_can_be_replaced() {
+        assert!(check_replace_id("0B7E1C2D-3A4B-4C5D-8E9F-0123456789AB").is_ok());
+        for bad in ["", "YDS-Test", "0b7e", "0b7e1c2d-3a4b-4c5d-8e9f-0123456789ag", "0b7e1c2d3a4b4c5d8e9f0123456789ab", "*"] {
+            assert!(check_replace_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_update_spec_names_the_vm_and_its_password_only() {
+        let d = tempfile::tempdir().unwrap();
+        let credential = d.path().join("cred.xml");
+        let bad = VmSettings { name: "a/b".into(), ..VmSettings::default() };
+        assert!(update_spec(&bad, &d.path().join("job"), &credential).unwrap_err().to_string().starts_with("Cannot update the test VM"));
+        assert!(!d.path().join("job").exists());
+        // The ISO is not needed to update a built VM.
+        let spec = update_spec(&VmSettings::default(), &d.path().join("job"), &credential).unwrap();
+        assert!(spec.args.iter().any(|a| a.ends_with("Studio-VmUpdate.ps1")));
+        assert_eq!(std::fs::read_to_string(d.path().join(r"job\Studio-VmUpdate.ps1")).unwrap(), UPDATE_SCRIPT);
+        let input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.path().join(r"job\input.json")).unwrap()).unwrap();
+        assert_eq!(input, serde_json::json!({ "name": "YDS-Test", "credentialPath": credential.to_string_lossy() }));
+    }
+
+    #[test]
+    fn an_update_moves_the_checkpoint_of_the_recorded_vm_only() {
+        let state = VmState {
+            vm_name: "YDS-Test".into(),
+            vm_id: "0B7E".into(),
+            checkpoint: CLEAN_CHECKPOINT.into(),
+            checkpoint_unix: 100,
+            os_build: "26300.9974".into(),
+            edition: "Windows 11 Enterprise".into(),
+        };
+        let lines = ["noise", r#"YDS-RESULT {"ok":true,"vmId":"0b7e","checkpointUnix":900,"osBuild":"26300.10001","installed":3,"failed":["KB1 (result 4, 0x80240022)"]}"#, "[12:00:00] Restored"];
+        let r = UpdateResult::from_lines(lines.into_iter()).unwrap();
+        assert_eq!((r.installed, r.failed.len()), (3, 1));
+        let next = r.apply(&state).unwrap();
+        assert_eq!((next.checkpoint_unix, next.os_build.as_str(), next.edition.as_str()), (900, "26300.10001", "Windows 11 Enterprise"));
+        assert!(UpdateResult { vm_id: "other".into(), ..r.clone() }.apply(&state).is_none(), "another VM's result");
+        assert!(UpdateResult { ok: false, ..r.clone() }.apply(&state).is_none());
+        let failed = UpdateResult::from_lines([r#"YDS-RESULT {"ok":false,"vmId":"0b7e","message":"no network"}"#].into_iter()).unwrap();
+        assert_eq!(failed.message, "no network");
+        let rebuild = BuildResult::from_lines([r#"YDS-RESULT {"ok":false,"replaced":true,"message":"x"}"#].into_iter()).unwrap();
+        assert!(rebuild.replaced);
     }
 
     fn open(dir: &tempfile::TempDir) -> crate::workspace::Workspace {

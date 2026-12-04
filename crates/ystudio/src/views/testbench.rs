@@ -201,6 +201,7 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
     let mut start = false;
     let mut cancel = false;
     let ready = crate::views::vm::ready(app);
+    let due = crate::views::vm::updates_due(app);
     let vm_settings = app.settings.vm.clone();
     let mut choice = app.bench.vm;
     let opts = &mut app.bench.live_options;
@@ -208,6 +209,9 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.set_max_width(560.0);
         ui.label(RichText::new("\u{E7BA}  Live install test").heading().color(theme::red()));
         let in_vm = crate::views::vm::choice_checkbox(ui, &vm_settings, ready, &mut choice, "Run the live test in the test VM");
+        if in_vm {
+            crate::views::vm::due_note(ui, due);
+        }
         if in_vm {
             ui.label(format!(
                 "This restores the test VM '{}' to its clean checkpoint, downloads {name}, INSTALLS it there, checks detection, \
