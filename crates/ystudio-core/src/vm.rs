@@ -523,20 +523,33 @@ pub fn recheckpointed<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<u6
 pub fn secure_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let icacls = system32().join("icacls.exe");
-    let path = dir.to_string_lossy().into_owned();
-    let steps: [&[&str]; 2] = [
-        // Take ownership first, so whoever made the folder cannot change it back.
-        &["/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"],
-        &["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"],
-    ];
-    for args in steps {
-        let spec = ProcessSpec::new("icacls", &icacls, dir).arg(path.clone()).args(args.iter().copied());
+    let children: Vec<PathBuf> = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?.flatten().map(|e| e.path()).collect();
+    for args in lock_commands(dir, &children) {
+        let spec = ProcessSpec::new("icacls", &icacls, dir).args(args.iter().map(String::as_str));
         let out = crate::process::run_output(&spec)?;
         if !out.success {
             bail!("Could not lock {}: {}", dir.display(), format!("{}{}", out.stdout, out.stderr).trim());
         }
     }
     Ok(())
+}
+
+/// The icacls runs behind [`secure_dir`]. The folder alone gets the explicit,
+/// protected permissions; what is already in it is reset to inherit them.
+/// Granting `(OI)(CI)` with `/T` instead would strip a file's inherited
+/// permissions and give it none, so even Administrators could not read it.
+fn lock_commands(dir: &Path, children: &[PathBuf]) -> Vec<Vec<String>> {
+    let path = dir.to_string_lossy().into_owned();
+    let words = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    // Take ownership first, so whoever made the folder cannot change it back.
+    let mut out = vec![
+        [vec![path.clone()], words(&["/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])].concat(),
+        [vec![path], words(&["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/C", "/Q"])].concat(),
+    ];
+    for child in children {
+        out.push([vec![child.to_string_lossy().into_owned()], words(&["/reset", "/T", "/C", "/Q"])].concat());
+    }
+    out
 }
 
 /// What a build reported in its `YDS-RESULT` line.
@@ -857,8 +870,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("old.txt"), "x").unwrap();
         secure_dir(&dir).unwrap();
+        // A second run, as before every worker job, must keep what is inside readable.
+        secure_dir(&dir).unwrap();
         let out = crate::process::run_output(&ProcessSpec::new("icacls", "icacls.exe", d.path()).arg(dir.join("old.txt").to_string_lossy())).unwrap();
-        assert!(!out.stdout.contains("Users") && out.stdout.contains("SYSTEM"), "{}", out.stdout);
+        assert!(!out.stdout.contains("Users") && out.stdout.contains("SYSTEM") && out.stdout.contains("Administrators"), "{}", out.stdout);
+        assert_eq!(std::fs::read_to_string(dir.join("old.txt")).unwrap(), "x");
+    }
+
+    #[test]
+    fn locking_grants_on_the_folder_only_and_resets_what_is_inside() {
+        let dir = Path::new(r"C:\ProgramData\YardstickStudio\Worker");
+        let cred = dir.join("YDS-Test-credential.xml");
+        let commands = lock_commands(dir, std::slice::from_ref(&cred));
+        assert_eq!(commands.len(), 3);
+        assert!(commands[0].contains(&"/setowner".to_string()) && commands[0].contains(&"/T".to_string()));
+        // The grant is the folder's alone: with /T it would leave files with no permissions.
+        assert!(commands[1].contains(&"/grant:r".to_string()) && !commands[1].contains(&"/T".to_string()));
+        assert_eq!(commands[2][0], cred.to_string_lossy());
+        assert!(commands[2].contains(&"/reset".to_string()));
     }
 
     /// Runs the real script. It only reads, so it is safe on any machine; what
