@@ -330,7 +330,17 @@ try {
         }
         if ($online) { Say 'The VM can reach the internet.' } else { Say 'WARNING: the VM cannot reach the internet yet, so live tests that download installers will fail.' }
 
-        $yaml = Get-Module -ListAvailable -Name powershell-yaml | Sort-Object Version -Descending | Select-Object -First 1
+        # This script runs in Windows PowerShell, whose module path leaves out
+        # PowerShell 7's folders, where the module is often installed.
+        $roots = @($env:PSModulePath -split ';') + @(
+            (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules'),
+            (Join-Path $env:ProgramFiles 'PowerShell\Modules'),
+            (Join-Path $env:ProgramFiles 'PowerShell\7\Modules'))
+        $yaml = $roots | Where-Object { $_ } | Select-Object -Unique | ForEach-Object {
+            Get-ChildItem -LiteralPath (Join-Path $_ 'powershell-yaml') -Directory -ErrorAction SilentlyContinue |
+                Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'powershell-yaml.psd1')) -and ($_.Name -as [version]) } |
+                ForEach-Object { [pscustomobject]@{ Version = [version]$_.Name; ModuleBase = $_.FullName } }
+        } | Sort-Object Version -Descending | Select-Object -First 1
         if ($yaml) {
             $destination = "C:\Program Files\WindowsPowerShell\Modules\powershell-yaml\$($yaml.Version)"
             Invoke-Command -Session $session -ArgumentList $destination -ScriptBlock { param($d) New-Item -ItemType Directory -Force -Path $d | Out-Null }
