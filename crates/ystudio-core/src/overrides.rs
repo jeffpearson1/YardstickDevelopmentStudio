@@ -257,7 +257,7 @@ pub fn resolve_shared_file(raw: &str) -> PathBuf {
 
 /// Expands `%NAME%` as `[Environment]::ExpandEnvironmentVariables` does: an
 /// unknown name is left as it is.
-fn expand_env(text: &str) -> String {
+pub(crate) fn expand_env(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('%') {

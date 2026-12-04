@@ -108,6 +108,27 @@ pub fn install_test(app: &mut StudioApp, recipe: &Path) -> Live {
     }
 }
 
+/// Starts a live install test in the test VM. Every Hyper-V step needs the
+/// elevated worker, so this asks for elevation whatever the recipe's context.
+pub fn vm_test(app: &mut StudioApp, recipe: &Path) -> Live {
+    if matches!(app.elevation, State::Off) {
+        begin(app);
+    }
+    let waker = app.waker.clone();
+    let Some(ws) = &app.ws else { return Live::Blocked("No workspace is open.".into()) };
+    match &mut app.elevation {
+        State::Off | State::Waiting { .. } => Live::Waiting,
+        State::Unavailable(reason) => Live::Blocked(reason.clone()),
+        State::Ready { session, tests, .. } => match session.vm_test(ws, recipe, &InstallTestOptions::live(), &app.settings, Some(waker)) {
+            Ok(proc) => {
+                *tests += 1;
+                Live::Started(Box::new(proc))
+            }
+            Err(e) => Live::Blocked(format!("{e:#}")),
+        },
+    }
+}
+
 /// Status bar badge.
 pub fn badge(app: &StudioApp, ui: &mut Ui) {
     let (text, color, hover) = match &app.elevation {

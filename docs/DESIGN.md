@@ -305,12 +305,12 @@ repair attempt, user-scope recipes continue, and *Retry elevation* asks again. A
 badge and a line above the run's progress show the session state; batch items show which
 step is running and, once done, whether the live test ran elevated.
 
-The worker accepts three requests over its pipe: run an install test for one recipe
-file, build the test VM (see *Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
+The worker accepts four requests over its pipe: run an install test for one recipe
+file, build the test VM, run a live test in it (both under *Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
 folder lists, accepts only `pwsh.exe`/`powershell.exe`, refuses `-Force`, and rebuilds the
 command itself through `harness::build`, so the core's production and path refusals still
-apply. For a VM build it checks the settings again and runs the build script embedded in its
-own executable. It never runs a command line it is sent. Two one-way pipes are used because
+apply. For a VM build or VM test it checks the request again (`vm::test_input` for a test) and
+runs the script embedded in its own executable. It never runs a command line it is sent. Two one-way pipes are used because
 synchronous reads and writes on a single handle serialise. Both pipes allow one instance
 (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local clients only. The Studio checks the client's
 PID against the process it launched. The worker checks the server's PID against its
@@ -399,11 +399,51 @@ cannot read the locked folder) and writes `VmState`. A failure after the VM exis
 turned off for inspection; the next build removes a VM that carries the Studio's note and has no
 `YDS-Clean` checkpoint, and a VM folder only when it holds the Studio's `yds-build.txt` marker.
 Restoring a Standard checkpoint taken while running leaves the VM *Saved* (verified on Server
-2025), so tests will restore and then start it, resuming in seconds.
+2025), so tests restore and then start it, resuming in seconds.
 
 Known trade-offs: the guest signs in automatically and its autologon password sits in its own
 registry, which is acceptable for an isolated, disposable test machine; a build cancelled mid-way
 may leave the ISO mounted.
+
+**Running a live test in the VM.** The automatic checks' live step goes to the VM when
+`views::vm::live_target` says so: the run's own choice (`workflow::Options::vm`, set by the
+consent dialog's *Run live tests in the test VM* box, which appears once the VM is ready and is
+ticked when *Use it for live tests* is on), else the default target. A run that chose the VM is
+blocked, never moved to this computer, if the VM is no longer ready: its consent covered the VM.
+The dialog's warning names the VM instead of this machine. Every Hyper-V step needs the worker,
+so a VM run asks for elevation whatever the recipes' contexts; the worker gets a `VmTest`
+request (workspace, recipe, options, VM settings), rebuilds the input with `vm::test_input`
+(refusing a production workspace, a recipe outside the workspace, dry runs and `-Force`), and
+runs the embedded `vm/test.ps1` from a per-job folder in its locked folder, as for the build.
+The script:
+
+1. takes a per-VM global mutex, so two Studio windows never share the VM;
+2. checks the VM carries the Studio's note and has `YDS-Clean`, restores it (turning the VM off
+   only when it is running: a *Saved* VM restores as it is), starts it, opens a PowerShell
+   Direct session with the saved credential, and sets the guest's clock from this computer's;
+3. once per clean checkpoint, when the guest lacks them: installs PowerShell 7 (the latest x64
+   MSI from GitHub, refused unless Authenticode-valid and signed by Microsoft; `Yardstick.psd1`
+   needs PowerShell 7) and copies `powershell-yaml` 0.4.12+ from this computer (looking in
+   PowerShell 7's module folders too), then saves `YDS-Clean` again (the new checkpoint before
+   the old one is removed) and prints `YDS-CHECKPOINT <unix>`, which updates `VmState`;
+4. copies the workspace without `.git`, `Artifacts`, `Temp`, `PackagerLogs` and logs (robocopy,
+   then one zip over PowerShell Direct) to `C:\YDS\Yardstick`. For a `manualDownload` recipe
+   (`manualDownloadFolder`, else its id, inherited from a `base` recipe too) it copies that
+   folder of the software dropbox (resolved as Yardstick does) to `C:\YDS\Dropbox` and points
+   the copy's `SoftwareDropbox` there, since the guest cannot reach this computer's share;
+5. runs `Invoke-RecipeInstallTest.ps1 -RecipePath … -ElevatedChild -RunRoot C:\YDS\Run` with
+   `pwsh` in the guest (as `ydsadmin`, elevated, so user-scope recipes install elevated there),
+   streaming its output into the job;
+6. copies `C:\YDS\Run` to `Artifacts\RecipeHarness\_install-tests\<timestamp>` in the
+   workspace, so `results::newest_run_since` and the rest of the checks read it as they read a
+   test on this computer;
+7. if the harness failed and *Keep a checkpoint of the VM as the test left it* is on, saves
+   `YDS-Failed-<timestamp>` (deleting those is left to the user, in Hyper-V Manager);
+8. always turns the VM off and restores `YDS-Clean`, so it waits *Saved* and clean, and ends with
+   `YDS-RESULT {json}`. A script failure's `YDS-RESULT {"ok":false…}` counts as environmental,
+   so it never goes to a repair agent.
+
+The Test tab's own live test still runs on this computer.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

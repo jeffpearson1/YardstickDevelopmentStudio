@@ -1330,6 +1330,10 @@ impl StudioApp {
             JobKind::SetupStatus { result } => views::setup::status_finished(self, ok, &result),
             JobKind::Setup { result } => views::setup::setup_finished(self, ok, &result),
             JobKind::WorkflowHarness { step, recipe_id } => {
+                // A VM test that installed what the harness needs saved the clean checkpoint again.
+                if let Some(unix) = ystudio_core::vm::recheckpointed(text.lines()) {
+                    views::vm::checkpoint_saved(self, unix);
+                }
                 crate::workflow::harness_finished(self, step, &recipe_id, ok, started, text);
             }
             JobKind::WorkflowRepair { before } => {

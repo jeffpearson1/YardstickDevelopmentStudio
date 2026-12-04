@@ -382,6 +382,141 @@ pub fn build_spec(settings: &VmSettings, dir: &Path, credential: &Path) -> Resul
         .env("NO_COLOR", "1"))
 }
 
+pub const TEST_SCRIPT: &str = include_str!("vm/test.ps1");
+const TEST_FILE: &str = "Studio-VmTest.ps1";
+/// The line the test script prints when it saved the clean checkpoint again, then the Unix time.
+pub const CHECKPOINT_PREFIX: &str = "YDS-CHECKPOINT ";
+
+/// A live install test in the VM: what the test script is given. Built and
+/// checked by [`test_input`], in the Studio for an early refusal and again in
+/// the elevated worker, which trusts nothing the Studio sends.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestInput {
+    pub name: String,
+    /// The workspace copied into the guest.
+    pub workspace: PathBuf,
+    /// The recipe, relative to the workspace.
+    pub recipe: String,
+    /// Passed to `Invoke-RecipeInstallTest.ps1` after the script's own.
+    pub harness_args: Vec<String>,
+    /// The recipe's staged media in the software dropbox, for a manualDownload recipe.
+    pub dropbox_source: Option<PathBuf>,
+    pub dropbox_folder: String,
+    /// Where the run's results are copied: the workspace's `_install-tests`.
+    pub results_root: PathBuf,
+    pub keep_failed: bool,
+}
+
+/// Checks a VM test request and works out what the test script needs. Refuses a
+/// production workspace, a recipe outside the workspace, a dry run (those stay
+/// on this computer) and `-Force` (the VM is clean, so it is never needed).
+pub fn test_input(settings: &VmSettings, ws: &crate::workspace::Workspace, recipe: &Path, options: &crate::harness::InstallTestOptions) -> Result<TestInput> {
+    if let Some(p) = name_problem(&settings.name) {
+        bail!("{p}");
+    }
+    ws.ensure_writable("run a VM test")?;
+    if options.what_if {
+        bail!("Dry runs stay on this computer; only live tests run in the VM.");
+    }
+    if options.force {
+        bail!("-Force is never used in the VM: it starts clean, so nothing is installed already.");
+    }
+    if !recipe.extension().is_some_and(|e| e.eq_ignore_ascii_case("yaml")) || !recipe.is_file() {
+        bail!("'{}' is not a recipe file.", recipe.display());
+    }
+    let (full, root) = (crate::normalize_path(recipe), crate::normalize_path(&ws.root));
+    // normalize_path lowercases, so it only decides containment; the path given keeps its case.
+    let inside = full.strip_prefix(&root).is_some_and(|r| r.len() > 1 && r.starts_with('\\'));
+    if !inside {
+        bail!("'{}' is outside the workspace '{}'.", recipe.display(), ws.root.display());
+    }
+    let relative = match recipe.strip_prefix(&ws.root) {
+        Ok(r) => r.to_string_lossy().replace('/', "\\"),
+        Err(_) => full[root.len() + 1..].to_string(),
+    };
+    let mut harness_args = Vec::new();
+    for (on, flag) in [(options.include_reinstall, "-IncludeReinstall"), (options.skip_uninstall, "-SkipUninstall"), (options.discard_installer, "-DiscardInstaller")] {
+        if on {
+            harness_args.push(flag.to_string());
+        }
+    }
+    for (flag, value) in [
+        ("-InstallTimeoutMinutes", options.install_timeout_minutes.clamp(1, 240)),
+        ("-DetectionSettleSeconds", options.detection_settle_seconds.min(900)),
+        ("-ResidueSettleSeconds", options.residue_settle_seconds.min(900)),
+    ] {
+        harness_args.extend([flag.to_string(), value.to_string()]);
+    }
+    let (dropbox_source, dropbox_folder) = match manual_media_folder(ws, recipe)? {
+        Some(folder) => (dropbox_root(ws).map(|d| d.join(&folder)), folder),
+        None => (None, String::new()),
+    };
+    Ok(TestInput {
+        name: settings.name.clone(),
+        workspace: ws.root.clone(),
+        recipe: relative,
+        harness_args,
+        dropbox_source,
+        dropbox_folder,
+        results_root: ws.layout.harness_artifacts.join("_install-tests"),
+        keep_failed: settings.keep_failed,
+    })
+}
+
+/// The dropbox folder a manualDownload recipe takes its media from (its
+/// `manualDownloadFolder`, else its id), or None for a recipe that downloads.
+fn manual_media_folder(ws: &crate::workspace::Workspace, recipe: &Path) -> Result<Option<String>> {
+    let mut doc = crate::recipe::RecipeDoc::load(recipe)?;
+    if let Some(base) = doc.get_str("base").filter(|b| crate::recipe::is_valid_id(b)) {
+        let dev = ws.development_recipe_path(&base);
+        let path = if dev.is_file() { dev } else { ws.layout.recipes.join(format!("{base}.yaml")) };
+        if let Ok(base) = crate::recipe::RecipeDoc::load(&path) {
+            doc = doc.merged_with_base(&base);
+        }
+    }
+    if !doc.get("manualDownload").and_then(serde_yaml::Value::as_bool).unwrap_or(false) {
+        return Ok(None);
+    }
+    let folder = doc.get_str("manualDownloadFolder").map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).unwrap_or_else(|| crate::harness::recipe_id(recipe));
+    if folder.contains(['\\', '/', ':']) || folder.split('.').all(str::is_empty) || folder.contains("..") {
+        bail!("The recipe's manualDownloadFolder '{folder}' must be a single folder name.");
+    }
+    Ok(Some(folder))
+}
+
+/// The workspace's software dropbox as Yardstick resolves it: environment
+/// variables expanded and a relative path anchored to the workspace.
+fn dropbox_root(ws: &crate::workspace::Workspace) -> Option<PathBuf> {
+    let raw = ws.software_dropbox.as_ref()?;
+    let expanded = PathBuf::from(crate::overrides::expand_env(&raw.to_string_lossy()));
+    Some(if expanded.is_absolute() || expanded.to_string_lossy().starts_with(r"\\") { expanded } else { ws.root.join(expanded) })
+}
+
+/// Builds the elevated command that runs a live test in the VM. Only the
+/// elevated worker calls this, with `dir` inside a [`secure_dir`].
+pub fn test_spec(input: &TestInput, dir: &Path, credential: &Path) -> Result<ProcessSpec> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let script = dir.join(TEST_FILE);
+    let path = dir.join("input.json");
+    std::fs::write(&script, TEST_SCRIPT).with_context(|| format!("writing {}", script.display()))?;
+    let mut payload = serde_json::to_value(input)?;
+    payload["credentialPath"] = credential.to_string_lossy().into();
+    payload["stagingDir"] = dir.join("staging").to_string_lossy().into();
+    std::fs::write(&path, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", path.display()))?;
+    Ok(ProcessSpec::new(format!("Live test {} in {}", input.recipe, input.name), windows_powershell(), dir)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script.to_string_lossy())
+        .args(["-InputPath"])
+        .arg(path.to_string_lossy())
+        .env("NO_COLOR", "1"))
+}
+
+/// The time a test saved the clean checkpoint again, from its output.
+pub fn recheckpointed<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<u64> {
+    lines.into_iter().filter_map(|l| l.trim().strip_prefix(CHECKPOINT_PREFIX.trim_end())).filter_map(|t| t.trim().parse().ok()).last()
+}
+
 /// Makes `dir` writable only by SYSTEM and Administrators, owned by
 /// Administrators, and replaces the permissions of anything already in it.
 /// Needs elevation.
@@ -606,6 +741,85 @@ mod tests {
         assert_eq!(input["media"], iso.to_string_lossy().as_ref());
         assert_eq!(input["credentialPath"], credential.to_string_lossy().as_ref());
         assert_eq!((input["cpus"].as_u64(), input["diskGb"].as_u64()), (Some(4), Some(80)));
+    }
+
+    fn open(dir: &tempfile::TempDir) -> crate::workspace::Workspace {
+        crate::workspace::Workspace::open(dir.path(), &[], &[]).unwrap()
+    }
+
+    #[test]
+    fn a_vm_test_gets_the_recipe_options_and_results_folder() {
+        let dir = crate::workspace::fake_workspace(None);
+        let ws = open(&dir);
+        let recipe = ws.development_recipe_path("brave");
+        let options = crate::harness::InstallTestOptions { include_reinstall: true, install_timeout_minutes: 999, ..crate::harness::InstallTestOptions::live() };
+        let input = test_input(&VmSettings { keep_failed: true, ..VmSettings::default() }, &ws, &recipe, &options).unwrap();
+        assert_eq!(input.recipe, r"Recipes\Development\brave.yaml");
+        assert_eq!(input.name, "YDS-Test");
+        assert!(input.keep_failed);
+        assert!(input.harness_args.contains(&"-IncludeReinstall".to_string()));
+        let timeout = input.harness_args.iter().position(|a| a == "-InstallTimeoutMinutes").unwrap();
+        assert_eq!(input.harness_args[timeout + 1], "240");
+        assert!(!input.harness_args.iter().any(|a| a == "-Force" || a == "-WhatIf" || a == "-NoElevate"));
+        assert!(input.results_root.ends_with(r"Artifacts\RecipeHarness\_install-tests"));
+        assert_eq!((input.dropbox_source.as_ref(), input.dropbox_folder.as_str()), (None, ""));
+
+        // The worker writes the script and its input next to each other.
+        let job = dir.path().join("job");
+        let spec = test_spec(&input, &job, &dir.path().join("cred.xml")).unwrap();
+        assert!(spec.args.iter().any(|a| a.ends_with("Studio-VmTest.ps1")));
+        assert_eq!(std::fs::read_to_string(job.join("Studio-VmTest.ps1")).unwrap(), TEST_SCRIPT);
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(job.join("input.json")).unwrap()).unwrap();
+        assert_eq!(written["recipe"], r"Recipes\Development\brave.yaml");
+        assert_eq!(written["stagingDir"], job.join("staging").to_string_lossy().as_ref());
+        assert!(written["harnessArgs"].is_array() && written["credentialPath"].is_string());
+    }
+
+    #[test]
+    fn a_vm_test_refuses_dry_runs_force_and_recipes_outside_the_workspace() {
+        let dir = crate::workspace::fake_workspace(None);
+        let ws = open(&dir);
+        let recipe = ws.development_recipe_path("brave");
+        let live = crate::harness::InstallTestOptions::live();
+        let err = |options: &crate::harness::InstallTestOptions, recipe: &Path, settings: &VmSettings| test_input(settings, &ws, recipe, options).unwrap_err().to_string();
+        assert!(err(&crate::harness::InstallTestOptions::dry_run(), &recipe, &VmSettings::default()).contains("Dry runs stay"));
+        assert!(err(&crate::harness::InstallTestOptions { force: true, ..live.clone() }, &recipe, &VmSettings::default()).contains("-Force"));
+        assert!(err(&live, &recipe, &VmSettings { name: "bad name".into(), ..VmSettings::default() }).contains("may use only"));
+        let outside = tempfile::tempdir().unwrap();
+        let stray = outside.path().join("stray.yaml");
+        std::fs::write(&stray, "id: stray\n").unwrap();
+        assert!(err(&live, &stray, &VmSettings::default()).contains("outside the workspace"));
+        // A sibling folder that merely starts with the workspace's name is outside too.
+        let sibling = PathBuf::from(format!("{}-other", dir.path().display()));
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("x.yaml"), "id: x\n").unwrap();
+        assert!(err(&live, &sibling.join("x.yaml"), &VmSettings::default()).contains("outside the workspace"));
+        let _ = std::fs::remove_dir_all(&sibling);
+        assert!(err(&live, &dir.path().join("missing.yaml"), &VmSettings::default()).contains("not a recipe file"));
+    }
+
+    #[test]
+    fn manual_download_recipes_bring_their_staged_media() {
+        let dir = crate::workspace::fake_workspace(Some("developmentOnly: true\nSoftwareDropbox: 'Dropbox'\n"));
+        let ws = open(&dir);
+        let recipe = ws.development_recipe_path("brave");
+        std::fs::write(&recipe, "id: brave\nmanualDownload: true\n").unwrap();
+        let live = crate::harness::InstallTestOptions::live();
+        let input = test_input(&VmSettings::default(), &ws, &recipe, &live).unwrap();
+        assert_eq!(input.dropbox_folder, "brave");
+        assert_eq!(input.dropbox_source, Some(dir.path().join(r"Dropbox\brave")));
+        // manualDownloadFolder wins, and inherits from a base recipe.
+        std::fs::write(ws.layout.recipes.join("chromium.yaml"), "id: chromium\nmanualDownload: true\nmanualDownloadFolder: Chromium Builds\n").unwrap();
+        std::fs::write(&recipe, "id: brave\nbase: chromium\n").unwrap();
+        assert_eq!(test_input(&VmSettings::default(), &ws, &recipe, &live).unwrap().dropbox_folder, "Chromium Builds");
+        std::fs::write(&recipe, "id: brave\nmanualDownload: true\nmanualDownloadFolder: ..\\..\\Windows\n").unwrap();
+        assert!(test_input(&VmSettings::default(), &ws, &recipe, &live).unwrap_err().to_string().contains("single folder name"));
+    }
+
+    #[test]
+    fn a_saved_checkpoint_is_read_from_the_test_output() {
+        assert_eq!(recheckpointed(["[10:00] Installing", "YDS-CHECKPOINT 1796339540", "done"]), Some(1_796_339_540));
+        assert_eq!(recheckpointed(["YDS-CHECKPOINT soon", "nothing"]), None);
     }
 
     #[test]

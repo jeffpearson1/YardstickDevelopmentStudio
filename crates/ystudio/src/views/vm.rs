@@ -45,6 +45,32 @@ impl VmUiState {
     }
 }
 
+/// The built VM is recorded with its clean checkpoint, under the name the settings use.
+pub fn ready(app: &StudioApp) -> bool {
+    app.vm_ui.state.as_ref().is_some_and(|s| s.ready(&app.settings.vm))
+}
+
+/// Where a run's live tests go: the run's own choice, else the default (the VM
+/// once it is ready, if the settings prefer it). Err when the run chose the VM
+/// and it is not ready: its consent covered the VM only, so this computer is never used instead.
+pub fn live_target(app: &StudioApp, choice: Option<bool>) -> Result<vm::TestTarget, String> {
+    match choice {
+        Some(true) if ready(app) => Ok(vm::TestTarget::Vm),
+        Some(true) => Err(format!("The test VM '{}' is not ready, and this run's live tests were to run in it.", app.settings.vm.name)),
+        Some(false) => Ok(vm::TestTarget::ThisComputer),
+        None => Ok(vm::default_target(&app.settings.vm, app.vm_ui.state.as_ref())),
+    }
+}
+
+/// A VM test saved the clean checkpoint again (after installing what the harness needs).
+pub fn checkpoint_saved(app: &mut StudioApp, unix: u64) {
+    let Some(state) = app.vm_ui.state.as_mut() else { return };
+    state.checkpoint_unix = unix;
+    if let Err(e) = state.save_to(&app.vm_ui.state_path) {
+        app.error(format!("The VM's clean checkpoint was saved again, but its record could not be updated: {e:#}"));
+    }
+}
+
 /// A build is waiting for elevation or running, so the elevated session must stay.
 pub fn building(app: &StudioApp) -> bool {
     app.vm_ui.pending_build || app.job_running(|k| matches!(k, JobKind::VmBuild))

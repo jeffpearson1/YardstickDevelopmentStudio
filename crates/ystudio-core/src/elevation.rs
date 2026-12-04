@@ -6,8 +6,9 @@
 //! pipe handle serialise. Each side checks the process id at the other end, and
 //! the worker also checks that its peer is this same executable, so no other
 //! process can drive it. The worker only runs install tests, which it rebuilds
-//! itself through [`harness::build`], and builds the test VM with the script
-//! embedded in this executable (see `vm`); it never runs a command line it is sent.
+//! itself through [`harness::build`], and builds the test VM and runs live tests
+//! in it with the scripts embedded in this executable (see `vm`); it never runs
+//! a command line it is sent.
 //! Closing the Studio's end stops the worker and any test it is running.
 
 use std::collections::HashMap;
@@ -50,6 +51,16 @@ enum Request {
     /// Builds the test VM from these settings with the embedded build script.
     VmBuild {
         job: u64,
+        settings: VmSettings,
+    },
+    /// Runs one live install test in the test VM with the embedded test script.
+    VmTest {
+        job: u64,
+        workspace: PathBuf,
+        production_paths: Vec<PathBuf>,
+        trusted_dev_paths: Vec<PathBuf>,
+        recipe: PathBuf,
+        options: InstallTestOptions,
         settings: VmSettings,
     },
     Cancel {
@@ -144,6 +155,22 @@ impl Session {
         let spec = ProcessSpec::new(format!("Build test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded build script)");
         let settings = settings.clone();
         self.start(spec, waker, |job| Request::VmBuild { job, settings })
+    }
+
+    /// Runs a live install test in the test VM. Consent is the caller's, as for
+    /// [`Self::install_test`]; the worker checks the request again.
+    pub fn vm_test(&self, ws: &Workspace, recipe: &Path, options: &InstallTestOptions, settings: &Settings, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        let input = vm::test_input(&settings.vm, ws, recipe, options)?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Live test {} in {}", harness::recipe_id(recipe), settings.vm.name), vm::windows_powershell(), &ws.root)
+            .arg("(the Studio's embedded VM test script)")
+            .arg(input.recipe);
+        let (workspace, recipe, options, vm_settings) = (ws.root.clone(), recipe.to_path_buf(), options.clone(), settings.vm.clone());
+        let (production_paths, trusted_dev_paths) = (settings.production_paths.clone(), settings.trusted_dev_paths.clone());
+        self.start(spec, waker, |job| Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings: vm_settings })
     }
 
     /// Registers a remote job and sends its request.
@@ -290,6 +317,10 @@ pub fn serve(base: &str, studio_pid: u32) -> Result<()> {
             Ok(Request::VmBuild { job, settings }) => {
                 connected &= launch(&mut jobs, &mut replies, job, prepare_vm_build(&settings, job));
             }
+            Ok(Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings }) => {
+                let prepared = prepare_vm_test(&workspace, &production_paths, &trusted_dev_paths, &recipe, &options, &settings, job);
+                connected &= launch(&mut jobs, &mut replies, job, prepared);
+            }
             Ok(Request::Cancel { job }) => {
                 for j in jobs.iter_mut().filter(|j| j.job == job) {
                     j.proc.cancel();
@@ -384,6 +415,27 @@ fn prepare_vm_build(settings: &VmSettings, job: u64) -> Result<(ProcessSpec, Opt
     let dir = base.join(format!("build-{}-{job}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let spec = vm::build_spec(settings, &dir, &vm::credential_path(&base, &settings.name))?;
+    Ok((spec, Some(dir)))
+}
+
+/// A live test in the VM, checked again here and written into a folder of the
+/// worker's own, like the build.
+fn prepare_vm_test(
+    workspace: &Path,
+    production: &[PathBuf],
+    trusted: &[PathBuf],
+    recipe: &Path,
+    options: &InstallTestOptions,
+    settings: &VmSettings,
+    job: u64,
+) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    let ws = Workspace::open(workspace, production, trusted)?;
+    let input = vm::test_input(settings, &ws, recipe, options)?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("test-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::test_spec(&input, &dir, &vm::credential_path(&base, &settings.name))?;
     Ok((spec, Some(dir)))
 }
 
@@ -672,6 +724,24 @@ exit 3
         assert!(p.text().contains(REFUSED) && p.text().contains("Choose the Windows 11 ISO"), "{}", p.text());
         assert!(session.vm_build(&VmSettings::default(), None).is_err(), "the Studio side refuses too");
 
+        // So does a VM test, sent straight down the pipe.
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        let request = Request::VmTest {
+            job,
+            workspace: ws.root.clone(),
+            production_paths: Vec::new(),
+            trusted_dev_paths: Vec::new(),
+            recipe: recipe("app"),
+            options: InstallTestOptions::dry_run(),
+            settings: VmSettings::default(),
+        };
+        send(&session.requests, &request).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("Dry runs stay"), "{}", p.text());
+        assert!(session.vm_test(&ws, &recipe("app"), &InstallTestOptions::dry_run(), &settings, None).is_err(), "the Studio side refuses too");
+
         let mut p = session.install_test(&ws, &recipe("slow"), &InstallTestOptions::live(), &settings, None).unwrap();
         wait(&mut p, |p| p.lines.iter().any(|l| l.text.contains("recipe=slow")));
         assert_eq!(session.running(), 1);
@@ -693,6 +763,16 @@ exit 3
     #[test]
     fn protocol_round_trips() {
         let request = Request::VmBuild { job: 3, settings: VmSettings::default() };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmTest {
+            job: 4,
+            workspace: PathBuf::from(r"C:\ws"),
+            production_paths: vec![PathBuf::from(r"C:\prod")],
+            trusted_dev_paths: Vec::new(),
+            recipe: PathBuf::from(r"C:\ws\Recipes\Development\app.yaml"),
+            options: InstallTestOptions::live(),
+            settings: VmSettings::default(),
+        };
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
         let reply = Reply::Line { job: 2, stderr: true, text: "x".into() };
         assert_eq!(serde_json::from_str::<Reply>(&serde_json::to_string(&reply).unwrap()).unwrap(), reply);
