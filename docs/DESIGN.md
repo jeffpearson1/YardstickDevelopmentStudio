@@ -422,7 +422,8 @@ The script:
    only when it is running: a *Saved* VM restores as it is), starts it, opens a PowerShell
    Direct session with the saved credential, and sets the guest's clock from this computer's;
 3. once per clean checkpoint, when the guest lacks them: installs PowerShell 7 (the latest x64
-   MSI from GitHub, refused unless Authenticode-valid and signed by Microsoft; `Yardstick.psd1`
+   zip from GitHub, refused unless its SHA-256 matches the release's `hashes.sha256` and the
+   unpacked `pwsh.exe` is Authenticode-valid and signed by Microsoft (7.7 ships no MSI); `Yardstick.psd1`
    needs PowerShell 7) and copies `powershell-yaml` 0.4.12+ from this computer (looking in
    PowerShell 7's module folders too), then saves `YDS-Clean` again (the new checkpoint before
    the old one is removed) and prints `YDS-CHECKPOINT <unix>`, which updates `VmState`;

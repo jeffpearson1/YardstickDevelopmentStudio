@@ -123,25 +123,45 @@ try {
     if ($needs.pwsh -or $needs.yaml) {
         if ($needs.pwsh) {
             Say 'Installing PowerShell 7 in the VM (once; the clean checkpoint is saved again afterwards).'
-            Invoke-Command -Session $session -ArgumentList $guestRoot -ScriptBlock {
-                param($root)
+            # The x64 zip: releases from 7.7 ship no MSI. Its hash must match the
+            # release's hashes.sha256 and pwsh.exe must carry Microsoft's signature.
+            Invoke-Command -Session $session -ArgumentList $guestRoot, $guestPwsh -ScriptBlock {
+                param($root, $pwsh)
                 $ErrorActionPreference = 'Stop'
                 $ProgressPreference = 'SilentlyContinue'
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                 $release = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -Headers @{ 'User-Agent' = 'YardstickDevelopmentStudio' }
-                $asset = @($release.assets | Where-Object { $_.name -like 'PowerShell-*-win-x64.msi' }) | Select-Object -First 1
-                if (-not $asset) { throw "PowerShell's latest release ($($release.tag_name)) has no x64 MSI." }
+                $asset = @($release.assets | Where-Object { $_.name -like 'PowerShell-*-win-x64.zip' }) | Select-Object -First 1
+                $sums = @($release.assets | Where-Object { $_.name -eq 'hashes.sha256' }) | Select-Object -First 1
+                if (-not $asset -or -not $sums) { throw "PowerShell's latest release ($($release.tag_name)) has no x64 zip with hashes." }
                 New-Item -ItemType Directory -Force -Path $root | Out-Null
-                $msi = Join-Path $root $asset.name
-                Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $msi
-                $signature = Get-AuthenticodeSignature -FilePath $msi
-                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
-                    throw "The PowerShell installer's signature is not a valid Microsoft one ($($signature.Status))."
+                $zip = Join-Path $root $asset.name
+                $sumsFile = Join-Path $root 'hashes.sha256'
+                Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+                Invoke-WebRequest -UseBasicParsing -Uri $sums.browser_download_url -OutFile $sumsFile
+                # Lines are "<sha256> *<file name>" (UTF-16, which Get-Content reads by its BOM).
+                $expected = Get-Content -LiteralPath $sumsFile | ForEach-Object {
+                    $parts = "$_".Trim() -split '\s+', 2
+                    if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $asset.name) { $parts[0] }
+                } | Select-Object -First 1
+                $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+                if (-not $expected -or $actual -ne $expected) {
+                    throw "$($asset.name)'s SHA-256 ($actual) does not match the release's hashes.sha256 ($expected)."
                 }
-                $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', 'ADD_PATH=1') -Wait -PassThru
-                Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
-                if ($p.ExitCode -notin 0, 3010) { throw "The PowerShell 7 installer failed with exit code $($p.ExitCode)." }
-            }
+                $target = Split-Path -Parent $pwsh
+                if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $target)
+                Remove-Item -LiteralPath $zip, $sumsFile -Force -ErrorAction SilentlyContinue
+                $signature = Get-AuthenticodeSignature -FilePath $pwsh
+                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
+                    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+                    throw "pwsh.exe's signature is not a valid Microsoft one ($($signature.Status))."
+                }
+                $version = & $pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+                if ($LASTEXITCODE -ne 0) { throw "PowerShell 7 was unpacked but does not start (exit code $LASTEXITCODE)." }
+                Write-Output "PowerShell $version"
+            } | ForEach-Object { Say "Installed $_ in the VM." }
         }
         $yaml = Find-PowerShellYaml
         if (-not $yaml -or $yaml.Version -lt [version]'0.4.12') {
