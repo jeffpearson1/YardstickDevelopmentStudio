@@ -1908,11 +1908,19 @@ impl StudioApp {
             });
             let (label, color, path) = workspace.unwrap_or_else(|| ("No workspace".into(), theme::grey(), "Open…".into()));
             theme::badge(ui, label, color);
+            // The path gives way when the row is full: it gets what the items after it
+            // (measured last frame) leave, and is cut short with an ellipsis.
+            let trailing_id = egui::Id::unique("status-bar-trailing-width");
+            let trailing = ui.data(|d| d.get_temp::<f32>(trailing_id)).unwrap_or(0.0);
+            let path_width = (ui.available_width() - trailing - 8.0).max(80.0);
             // The folder's own actions live behind its path, so no page needs a workspace card.
-            egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new(path).weak()).frame_when_inactive(false))
-                .ui(ui, |ui| views::home::workspace_menu(self, ui))
-                .0
-                .on_hover_text("Open another folder, reload, or show this one in Explorer");
+            ui.allocate_ui(egui::vec2(path_width, 24.0), |ui| {
+                egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new(&path).weak()).frame_when_inactive(false).truncate())
+                    .ui(ui, |ui| views::home::workspace_menu(self, ui))
+                    .0
+                    .on_hover_text(format!("{path}\nOpen another folder, reload, or show this one in Explorer"));
+            });
+            let trailing_start = ui.cursor().min.x;
             views::branches::chip(self, ui);
             self.open_recipe_chip(ui);
             ui.separator();
@@ -1930,6 +1938,12 @@ impl StudioApp {
                 let paint = self.perf.paint_ms.map(|p| format!(", paint {p:.1} ms")).unwrap_or_default();
                 ui.label(RichText::new(format!("UI {:.1} ms (max {:.1}){paint}", self.perf.avg_ms, self.perf.max_ms)).weak())
                     .on_hover_text(format!("Time to build (and paint) the last frames, renderer: {}. Ctrl+Shift+P hides this.", self.perf.renderer));
+            }
+            // The status message truncates itself into whatever is left, so it is not counted.
+            let trailing_width = ui.cursor().min.x - trailing_start;
+            if (trailing_width - trailing).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(trailing_id, trailing_width));
+                ui.ctx().request_repaint();
             }
             if let Some(at) = self.status.at
                 && at.elapsed().as_secs() < 20

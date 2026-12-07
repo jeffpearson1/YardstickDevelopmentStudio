@@ -745,6 +745,18 @@ mod tests {
         app.settings.vm.media = Some(iso);
     }
 
+    /// A narrow window with every status-bar item showing: the workspace path
+    /// gives way, so the session badge on the right stays on screen.
+    #[test]
+    fn a_full_status_bar_shortens_the_path_instead_of_clipping_the_badges() {
+        let (_dir, mut app) = fake_app();
+        app.vm_ui.pending = Some(super::Pending::Update);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.elevation = crate::elevation::State::Waiting { rx, since: std::time::Instant::now() };
+        app.perf.show = true;
+        render(&mut app, "status-bar-full-narrow", 1200, 900);
+    }
+
     #[test]
     fn the_build_dialog_renders_and_asks_for_elevation_only_when_confirmed() {
         let (dir, mut app) = fake_app();
