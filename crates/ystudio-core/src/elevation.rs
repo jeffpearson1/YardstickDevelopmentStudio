@@ -61,6 +61,12 @@ enum Request {
         job: u64,
         settings: VmSettings,
     },
+    /// Moves the test VM from the settings' folder to `to`.
+    VmMove {
+        job: u64,
+        settings: VmSettings,
+        to: PathBuf,
+    },
     /// Runs one live install test in the test VM with the embedded test script.
     VmTest {
         job: u64,
@@ -181,6 +187,21 @@ impl Session {
         let spec = ProcessSpec::new(format!("Update test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded update script)");
         let settings = settings.clone();
         self.start(spec, waker, |job| Request::VmUpdate { job, settings })
+    }
+
+    /// Moves the test VM to the folder `to`. The caller must have the user's
+    /// confirmation; the worker checks the request again.
+    pub fn vm_move(&self, settings: &VmSettings, to: &Path, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        vm::check_move_target(settings, to)?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Move test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir())
+            .arg("(the Studio's embedded move script)")
+            .arg(to.to_string_lossy());
+        let (settings, to) = (settings.clone(), to.to_path_buf());
+        self.start(spec, waker, |job| Request::VmMove { job, settings, to })
     }
 
     /// Runs a live install test in the test VM. Consent is the caller's, as for
@@ -346,6 +367,9 @@ pub fn serve(base: &str, studio_pid: u32) -> Result<()> {
             Ok(Request::VmUpdate { job, settings }) => {
                 connected &= launch(&mut jobs, &mut replies, job, prepare_vm_update(&settings, job));
             }
+            Ok(Request::VmMove { job, settings, to }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_move(&settings, &to, job));
+            }
             Ok(Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings }) => {
                 let prepared = prepare_vm_test(&workspace, &production_paths, &trusted_dev_paths, &recipe, &options, &settings, job);
                 connected &= launch(&mut jobs, &mut replies, job, prepared);
@@ -447,6 +471,17 @@ fn prepare_vm_build(settings: &VmSettings, replace_id: Option<&str>, job: u64) -
     let dir = base.join(format!("build-{}-{job}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let spec = vm::build_spec(settings, &dir, &vm::credential_path(&base, &settings.name), replace_id)?;
+    Ok((spec, Some(dir)))
+}
+
+/// A VM move, written into a folder of the worker's own, like the build.
+fn prepare_vm_move(settings: &VmSettings, to: &Path, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    vm::check_move_target(settings, to)?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("move-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::move_spec(settings, to, &dir)?;
     Ok((spec, Some(dir)))
 }
 
@@ -786,6 +821,14 @@ exit 3
         wait(&mut p, |p| !p.is_running());
         assert!(p.text().contains(REFUSED) && p.text().contains("Cannot update the test VM"), "{}", p.text());
         assert!(session.vm_update(&unnamed, None).is_err(), "the Studio side refuses too");
+        // And a move to a network share.
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmMove { job, settings: VmSettings::default(), to: PathBuf::from(r"\\server\VMs") }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("network share"), "{}", p.text());
+        assert!(session.vm_move(&VmSettings::default(), Path::new(r"\\server\VMs"), None).is_err(), "the Studio side refuses too");
 
         // So does a VM test, sent straight down the pipe.
         let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
@@ -828,6 +871,8 @@ exit 3
         let request = Request::VmBuild { job: 3, settings: VmSettings::default(), replace_id: Some("0b7e1c2d-3a4b-4c5d-8e9f-0123456789ab".into()) };
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
         let request = Request::VmUpdate { job: 5, settings: VmSettings::default() };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmMove { job: 6, settings: VmSettings::default(), to: PathBuf::from(r"D:\VMs") };
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
         let request = Request::VmTest {
             job: 4,

@@ -305,8 +305,8 @@ repair attempt, user-scope recipes continue, and *Retry elevation* asks again. A
 badge and a line above the run's progress show the session state; batch items show which
 step is running and, once done, whether the live test ran elevated.
 
-The worker accepts five requests over its pipe: run an install test for one recipe
-file, build (or rebuild) the test VM, install its Windows updates, run a live test in it (all under
+The worker accepts six requests over its pipe: run an install test for one recipe
+file, build (or rebuild) the test VM, install its Windows updates, move it to another folder, run a live test in it (all under
 *Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
 folder lists, accepts only `pwsh.exe`/`powershell.exe`, refuses `-Force`, and rebuilds the
 command itself through `harness::build`, so the core's production and path refusals still
@@ -468,6 +468,17 @@ for the VM, and greys out `-Force`, which the worker refuses there. A VM test it
 UAC prompt is up waits in `BenchState::vm_pending` and starts when the session is ready, or
 fails the step if elevation is declined; a pending or running Test tab live test keeps the
 session open.
+
+**Moving the VM.** Once the VM is built, the VM folder setting cannot be edited directly;
+after that its button is *Move…*. The chosen folder is checked (`vm::check_move_target`: a full
+local path, not a share, not the current folder), a confirmation shows from and to, and the
+worker gets a `VmMove` request (the VM settings and the new folder), which it checks again and
+runs the embedded `vm/move.ps1`. The script takes the per-VM mutex, checks the Studio's note,
+refuses a non-empty `<to>\<name>`, adds up the VM's configuration, disk, checkpoint and smart
+paging folders and refuses a drive without that much plus 5 GB free, then runs
+`Move-VMStorage -DestinationStoragePath <to>\<name>` (which moves a running, saved or off VM),
+moves `yds-build.txt` along and removes the old folder once it holds no files. Its
+`YDS-RESULT {ok, folder}` sets the VM folder setting.
 
 **Updating the VM.** Builds turn the guest's automatic updates off by policy (`NoAutoUpdate`),
 so the clean checkpoint stays fixed between updates the user starts. Once the checkpoint is older

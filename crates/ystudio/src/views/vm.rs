@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, Ui};
-use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, UpdateResult, VmState, iso::Edition};
+use ystudio_core::vm::{self, BuildResult, CheckLevel, CheckReport, MoveResult, UpdateResult, VmState, iso::Edition};
 
 use super::settings::{GROUP_GAP, form_row};
 use crate::app::{JobKind, StudioApp};
@@ -21,7 +21,9 @@ pub struct VmUiState {
     state_path: PathBuf,
     /// The build confirmation, while it is open: whether its box is ticked.
     build_modal: Option<bool>,
-    /// A confirmed build or update waiting for the elevated session.
+    /// The move confirmation, while it is open: the folder chosen.
+    move_modal: Option<PathBuf>,
+    /// A confirmed build, update or move waiting for the elevated session.
     pending: Option<Pending>,
     /// The most recent build or update job.
     pub build_job: Option<u64>,
@@ -34,7 +36,7 @@ impl Default for VmUiState {
         let state_path = VmState::default_path();
         // Tests never read this computer's real record.
         let state = if cfg!(test) { None } else { VmState::load_from(&state_path) };
-        Self { check: CheckState::Idle, state, state_path, build_modal: None, pending: None, build_job: None, editions: None }
+        Self { check: CheckState::Idle, state, state_path, build_modal: None, move_modal: None, pending: None, build_job: None, editions: None }
     }
 }
 
@@ -44,6 +46,8 @@ enum Pending {
     /// A build; a rebuild names the recorded VM's id, which it replaces.
     Build { replace_id: Option<String> },
     Update,
+    /// Moves the VM to this folder (the new VM folder setting).
+    Move { to: PathBuf },
 }
 
 impl VmUiState {
@@ -100,12 +104,18 @@ pub fn checkpoint_saved(app: &mut StudioApp, unix: u64) {
 
 /// A build or update is waiting for elevation or running, so the elevated session must stay.
 pub fn busy(app: &StudioApp) -> bool {
-    app.vm_ui.pending.is_some() || app.job_running(|k| matches!(k, JobKind::VmBuild | JobKind::VmUpdate))
+    app.vm_ui.pending.is_some() || app.job_running(|k| matches!(k, JobKind::VmBuild | JobKind::VmUpdate | JobKind::VmMove))
 }
 
-/// What the busy VM job is doing, for the elevated session's status: "building" or "updating".
+/// What the busy VM job is doing, for the elevated session's status: "building", "updating" or "moving".
 pub fn busy_doing(app: &StudioApp) -> &'static str {
-    if matches!(app.vm_ui.pending, Some(Pending::Update)) || app.job_running(|k| matches!(k, JobKind::VmUpdate)) { "updating" } else { "building" }
+    if matches!(app.vm_ui.pending, Some(Pending::Update)) || app.job_running(|k| matches!(k, JobKind::VmUpdate)) {
+        "updating"
+    } else if matches!(app.vm_ui.pending, Some(Pending::Move { .. })) || app.job_running(|k| matches!(k, JobKind::VmMove)) {
+        "moving"
+    } else {
+        "building"
+    }
 }
 
 /// The ready VM's clean checkpoint is older than the reminder setting: its age in days.
@@ -225,6 +235,9 @@ fn actions_row(app: &mut StudioApp, ui: &mut Ui) {
             } else if busy && doing == "updating" {
                 ui.spinner();
                 ui.label("Installing updates in the VM. It can take an hour or more; its progress is in the console.");
+            } else if busy && doing == "moving" {
+                ui.spinner();
+                ui.label("Moving the VM to its new folder. Its progress is in the console.");
             } else if busy {
                 ui.spinner();
                 ui.label("Building the VM. It takes 20 to 40 minutes; its progress is in the console.");
@@ -243,6 +256,7 @@ fn actions_row(app: &mut StudioApp, ui: &mut Ui) {
 /// The build confirmation. Building adds a switch and a NAT network to this
 /// computer, so it says so and asks once.
 pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
+    move_modal(app, ctx);
     let Some(mut ack) = app.vm_ui.build_modal else { return };
     let s = app.settings.vm.clone();
     // A rebuild replaces the recorded VM, matched by its Hyper-V id.
@@ -305,10 +319,56 @@ pub fn build_modal(app: &mut StudioApp, ctx: &egui::Context) {
     }
 }
 
+/// The move confirmation: from where to where, and what moves.
+fn move_modal(app: &mut StudioApp, ctx: &egui::Context) {
+    let Some(to) = app.vm_ui.move_modal.clone() else { return };
+    let s = app.settings.vm.clone();
+    let (mut start, mut cancel) = (false, false);
+    egui::Modal::new(egui::Id::unique("vm-move-modal")).show(ctx, |ui| {
+        ui.set_max_width(560.0);
+        ui.label(RichText::new("Move the test VM").heading());
+        ui.label("The Studio moves the VM's virtual disk, configuration and checkpoints to the new folder. Windows asks for administrator approval once.");
+        ui.add_space(6.0);
+        egui::Grid::new("vm-move-grid").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (label, value) in [("From", s.folder.join(&s.name)), ("To", to.join(&s.name))] {
+                ui.label(label);
+                ui.add(egui::Label::new(RichText::new(value.display().to_string()).semibold()).wrap());
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "It waits for a test or update that is using the VM, checks there is room first, and removes the old folder once it is empty. \
+                 Moving to another drive copies everything, so it can take a while.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            start = theme::primary(ui, true, "Move").clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if cancel {
+        app.vm_ui.move_modal = None;
+    }
+    if start {
+        app.vm_ui.move_modal = None;
+        app.vm_ui.pending = Some(Pending::Move { to });
+        crate::elevation::begin(app);
+    }
+}
+
 /// Starts a confirmed build or update once the elevated session is up.
 pub fn poll(app: &mut StudioApp) {
     let Some(pending) = app.vm_ui.pending.clone() else { return };
-    let what = if pending == Pending::Update { "updated" } else { "built" };
+    let what = match pending {
+        Pending::Update => "updated",
+        Pending::Move { .. } => "moved",
+        Pending::Build { .. } => "built",
+    };
     use crate::elevation::State;
     let started = match &app.elevation {
         State::Waiting { .. } => return,
@@ -317,13 +377,18 @@ pub fn poll(app: &mut StudioApp) {
         State::Ready { session, .. } => match &pending {
             Pending::Build { replace_id } => session.vm_build(&app.settings.vm, replace_id.as_deref(), Some(app.waker.clone())),
             Pending::Update => session.vm_update(&app.settings.vm, Some(app.waker.clone())),
+            Pending::Move { to } => session.vm_move(&app.settings.vm, to, Some(app.waker.clone())),
         }
         .map_err(|e| format!("{e:#}")),
     };
     app.vm_ui.pending = None;
     match started {
         Ok(proc) => {
-            let kind = if pending == Pending::Update { JobKind::VmUpdate } else { JobKind::VmBuild };
+            let kind = match pending {
+                Pending::Update => JobKind::VmUpdate,
+                Pending::Move { .. } => JobKind::VmMove,
+                Pending::Build { .. } => JobKind::VmBuild,
+            };
             let id = app.add_job(proc, kind);
             app.vm_ui.build_job = Some(id);
         }
@@ -360,6 +425,25 @@ pub fn build_finished(app: &mut StudioApp, id: u64) {
             }
             let why = Some(r.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "it stopped without a result; its output is in the console".into());
             app.error(format!("The test VM was not built: {why}"));
+        }
+    }
+}
+
+/// A move ended: point the VM folder setting at the new folder, or say why it did not move.
+pub fn move_finished(app: &mut StudioApp, id: u64) {
+    let Some(job) = app.job(id) else { return };
+    let result = MoveResult::from_lines(job.proc.lines.iter().map(|l| l.text.as_str()));
+    let cancelled = job.proc.cancelled;
+    match result {
+        Some(r) if r.ok && !r.folder.is_empty() => {
+            app.settings.vm.folder = PathBuf::from(&r.folder);
+            app.save_settings();
+            app.notify(format!("{} is now kept in {}.", app.settings.vm.name, app.settings.vm.folder.join(&app.settings.vm.name).display()));
+        }
+        _ if cancelled => app.error("The VM move was cancelled. Hyper-V finishes or undoes a move it started; check Hyper-V Manager before moving it again."),
+        r => {
+            let why = r.map(|r| r.message).filter(|m| !m.is_empty()).unwrap_or_else(|| "it stopped without a result; its output is in the console".into());
+            app.error(format!("The test VM was not moved: {why}"));
         }
     }
 }
@@ -402,6 +486,8 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
     // Renaming or moving a built VM would leave the old one behind.
     let built = app.vm_ui.state.is_some();
     let locked = "Fixed once the VM is built.";
+    let busy_now = busy(app);
+    let mut move_to = None;
     let s = &mut app.settings.vm;
     let cache = &mut app.vm_ui.editions;
 
@@ -450,9 +536,18 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
     });
     form_row(ui, "VM folder", Some("Where the VM's configuration, virtual disk and checkpoints are kept."), |ui| {
         ui.add(egui::Label::new(RichText::new(s.folder.display().to_string()).weak()).truncate());
-        let r = ui.add_enabled(!built, egui::Button::new("\u{E8DA}  Choose folder…"));
-        let r = if built { r.on_disabled_hover_text(locked) } else { r };
-        if r.clicked()
+        if built {
+            // A built VM moves with it, through the elevated worker.
+            let r = ui
+                .add_enabled(!busy_now, egui::Button::new("\u{E8DE}  Move…"))
+                .on_hover_text("Moves the VM's disk, configuration and checkpoints to another folder. Asks for administrator approval once.")
+                .on_disabled_hover_text("Wait for the VM's build, update or move to finish.");
+            if r.clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title("Move the test VM to").set_directory(&s.folder).pick_folder()
+            {
+                move_to = Some(p);
+            }
+        } else if ui.button("\u{E8DA}  Choose folder…").clicked()
             && let Some(p) = rfd::FileDialog::new().set_title("Folder for the test VM").pick_folder()
         {
             s.folder = p;
@@ -497,6 +592,12 @@ fn settings_rows(app: &mut StudioApp, ui: &mut Ui) {
             ui.label(RichText::new("No reminders.").small().weak());
         }
     });
+    if let Some(to) = move_to {
+        match vm::check_move_target(&app.settings.vm, &to) {
+            Ok(()) => app.vm_ui.move_modal = Some(to),
+            Err(e) => app.error(format!("{e:#}")),
+        }
+    }
     if save {
         app.save_settings();
     }
@@ -649,6 +750,7 @@ pub fn check_finished(app: &mut StudioApp, ok: bool, result: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use ystudio_core::vm::{CLEAN_CHECKPOINT, CheckReport, VmState};
 
     use super::{CheckState, VmUiState};
@@ -803,7 +905,11 @@ mod tests {
     /// Runs a fake VM job of `kind` to its end with these output lines.
     fn finish(app: &mut crate::app::StudioApp, dir: &std::path::Path, kind: super::JobKind, lines: &[&str], cancel: bool) {
         use ystudio_core::process::{ProcessSpec, RunningProcess, Stream};
-        let update = matches!(kind, super::JobKind::VmUpdate);
+        let which = match kind {
+            super::JobKind::VmUpdate => 1,
+            super::JobKind::VmMove => 2,
+            _ => 0,
+        };
         let (proc, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", dir), "elevated", None, Box::new(|| {}));
         let id = app.add_job(proc, kind);
         for l in lines {
@@ -817,7 +923,31 @@ mod tests {
         while job.proc.is_running() {
             job.proc.poll();
         }
-        if update { super::update_finished(app, id) } else { super::build_finished(app, id) }
+        match which {
+            1 => super::update_finished(app, id),
+            2 => super::move_finished(app, id),
+            _ => super::build_finished(app, id),
+        }
+    }
+
+    #[test]
+    fn a_move_asks_first_and_points_the_setting_at_the_new_folder() {
+        let (dir, mut app) = fake_app();
+        app.vm_ui = VmUiState::with_state_for_tests(Some(built(0)), dir.path());
+        app.vm_ui.move_modal = Some(PathBuf::from(r"D:\VMs"));
+        render(&mut app, "vm-move-modal", 1400, 1000);
+        assert!(app.vm_ui.move_modal.is_some() && app.vm_ui.pending.is_none(), "nothing starts until Move is clicked");
+        app.vm_ui.move_modal = None;
+
+        let old = app.settings.vm.folder.clone();
+        finish(&mut app, dir.path(), super::JobKind::VmMove, &[r#"YDS-RESULT {"ok":false,"folder":"","message":"D:\\ has 3 GB free"}"#], false);
+        assert_eq!(app.settings.vm.folder, old);
+        assert!(app.status.error && app.status.text.contains("3 GB free"), "{}", app.status.text);
+        finish(&mut app, dir.path(), super::JobKind::VmMove, &[r#"YDS-RESULT {"ok":true,"folder":"D:\\VMs","message":""}"#], false);
+        assert_eq!(app.settings.vm.folder, PathBuf::from(r"D:\VMs"));
+        assert!(!app.status.error && app.status.text.contains(r"D:\VMs\YDS-Test"), "{}", app.status.text);
+        app.vm_ui.pending = Some(super::Pending::Move { to: PathBuf::from(r"E:\VMs") });
+        assert_eq!(super::busy_doing(&app), "moving");
     }
 
     #[test]

@@ -662,6 +662,62 @@ impl UpdateResult {
     }
 }
 
+pub const MOVE_SCRIPT: &str = include_str!("vm/move.ps1");
+const MOVE_FILE: &str = "Studio-VmMove.ps1";
+
+/// Refuses a folder the VM cannot be moved to: not a full local path, a
+/// network share, or the folder it is already in.
+pub fn check_move_target(settings: &VmSettings, to: &Path) -> Result<()> {
+    ensure_named(settings, "move the test VM")?;
+    let text = to.to_string_lossy();
+    if text.starts_with(r"\\") {
+        bail!("Cannot move the test VM to a network share ({text}); choose a folder on a local drive.");
+    }
+    if !to.is_absolute() {
+        bail!("Cannot move the test VM to '{text}': choose a full path such as D:\\VMs.");
+    }
+    let same = |a: &Path, b: &Path| a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'));
+    if same(to, &settings.folder) {
+        bail!("The test VM is already in {text}.");
+    }
+    Ok(())
+}
+
+/// Builds the elevated command that moves the VM from the settings' folder to
+/// `to`. Only the elevated worker calls this, with `dir` inside a [`secure_dir`].
+pub fn move_spec(settings: &VmSettings, to: &Path, dir: &Path) -> Result<ProcessSpec> {
+    check_move_target(settings, to)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let script = dir.join(MOVE_FILE);
+    let input = dir.join("input.json");
+    std::fs::write(&script, MOVE_SCRIPT).with_context(|| format!("writing {}", script.display()))?;
+    let payload = serde_json::json!({ "name": settings.name, "from": settings.folder.to_string_lossy(), "to": to.to_string_lossy() });
+    std::fs::write(&input, serde_json::to_string_pretty(&payload)?).with_context(|| format!("writing {}", input.display()))?;
+    Ok(ProcessSpec::new(format!("Move test VM {}", settings.name), windows_powershell(), dir)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script.to_string_lossy())
+        .args(["-InputPath"])
+        .arg(input.to_string_lossy())
+        .env("NO_COLOR", "1"))
+}
+
+/// What a move reported in its `YDS-RESULT` line.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MoveResult {
+    pub ok: bool,
+    /// The new VM folder setting.
+    pub folder: String,
+    pub message: String,
+}
+
+impl MoveResult {
+    /// The last `YDS-RESULT` line among a job's output lines, if any.
+    pub fn from_lines<'a>(lines: impl DoubleEndedIterator<Item = &'a str>) -> Option<Self> {
+        lines.rev().find_map(|l| l.trim().strip_prefix(RESULT_PREFIX.trim_end()).and_then(|j| serde_json::from_str(j.trim()).ok()))
+    }
+}
+
 /// Refuses an action on a built VM when its name cannot be used.
 pub fn ensure_named(settings: &VmSettings, action: &str) -> Result<()> {
     if let Some(p) = name_problem(&settings.name) {
@@ -838,6 +894,28 @@ mod tests {
         assert_eq!(input["credentialPath"], credential.to_string_lossy().as_ref());
         assert_eq!((input["cpus"].as_u64(), input["diskGb"].as_u64()), (Some(4), Some(80)));
         assert_eq!(input["replaceId"], "0b7e");
+    }
+
+    #[test]
+    fn a_move_needs_a_new_local_folder_and_writes_both_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = VmSettings { folder: PathBuf::from(r"C:\ProgramData\YardstickStudio\VMs"), ..VmSettings::default() };
+        for (to, why) in [
+            (r"\\server\share\VMs", "network share"),
+            (r"VMs", "full path"),
+            (r"c:\programdata\yardstickstudio\vms\", "already in"),
+        ] {
+            let err = move_spec(&settings, Path::new(to), &d.path().join("job")).unwrap_err();
+            assert!(err.to_string().contains(why), "{to}: {err:#}");
+        }
+        assert!(!d.path().join("job").exists());
+        let spec = move_spec(&settings, Path::new(r"D:\VMs"), &d.path().join("job")).unwrap();
+        assert!(spec.args.iter().any(|a| a.ends_with("Studio-VmMove.ps1")));
+        assert_eq!(std::fs::read_to_string(d.path().join(r"job\Studio-VmMove.ps1")).unwrap(), MOVE_SCRIPT);
+        let input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.path().join(r"job\input.json")).unwrap()).unwrap();
+        assert_eq!(input, serde_json::json!({ "name": "YDS-Test", "from": r"C:\ProgramData\YardstickStudio\VMs", "to": r"D:\VMs" }));
+        let r = MoveResult::from_lines([r#"YDS-RESULT {"ok":true,"folder":"D:\\VMs","message":""}"#].into_iter()).unwrap();
+        assert_eq!((r.ok, r.folder.as_str()), (true, r"D:\VMs"));
     }
 
     #[test]
