@@ -409,6 +409,9 @@ pub struct TestInput {
     /// Where the run's results are copied: the workspace's `_install-tests`.
     pub results_root: PathBuf,
     pub keep_failed: bool,
+    /// `installExperience: user`: the test runs as the VM's signed-in standard
+    /// user, unelevated; otherwise as SYSTEM.
+    pub user_scope: bool,
 }
 
 /// Checks a VM test request and works out what the test script needs. Refuses a
@@ -464,6 +467,7 @@ pub fn test_input(settings: &VmSettings, ws: &crate::workspace::Workspace, recip
         dropbox_folder,
         results_root: ws.layout.harness_artifacts.join("_install-tests"),
         keep_failed: settings.keep_failed,
+        user_scope: !crate::harness::runs_elevated(recipe),
     })
 }
 
@@ -912,6 +916,11 @@ mod tests {
         assert_eq!(written["recipe"], r"Recipes\Development\brave.yaml");
         assert_eq!(written["stagingDir"], job.join("staging").to_string_lossy().as_ref());
         assert!(written["harnessArgs"].is_array() && written["credentialPath"].is_string());
+        // A system-context recipe runs as SYSTEM in the VM; a user-scope one as the standard user.
+        assert_eq!(written["userScope"], false);
+        let user = ws.development_recipe_path("spotify");
+        std::fs::write(&user, "id: spotify\ndisplayName: Spotify\ninstallExperience: user\n").unwrap();
+        assert!(test_input(&VmSettings::default(), &ws, &user, &options).unwrap().user_scope);
     }
 
     #[test]

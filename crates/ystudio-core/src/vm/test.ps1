@@ -6,10 +6,14 @@
 #      checkpoint comes back Saved, so Start-VM resumes it in seconds), then
 #      sets the guest's clock from this computer's;
 #   2. once per clean checkpoint: installs PowerShell 7 (the harness needs it)
-#      and powershell-yaml in the guest and saves the checkpoint again;
+#      and powershell-yaml in the guest, adds the standard user ydsuser and
+#      signs the VM in as it, and saves the checkpoint again;
 #   3. copies in the workspace (without .git and Artifacts) and any media the
 #      recipe stages in the software dropbox;
-#   4. runs Invoke-RecipeInstallTest.ps1 in the guest with pwsh, streaming its output;
+#   4. runs Invoke-RecipeInstallTest.ps1 in the guest with pwsh from a scheduled
+#      task, as the Intune Management Extension would: as SYSTEM for a
+#      system-context recipe, or unelevated in ydsuser's desktop session for an
+#      installExperience: user one. Its log streams into the job;
 #   5. copies the run's results into the workspace's _install-tests folder,
 #      where the Studio reads them as it does for a test on this computer;
 #   6. optionally checkpoints a failed VM as YDS-Failed-<time>, then turns the
@@ -18,7 +22,7 @@
 # again, and ends with "YDS-RESULT {json}".
 #
 # in.json: { name, credentialPath, workspace, recipe (relative to the
-#            workspace), harnessArgs[], dropboxSource, dropboxFolder,
+#            workspace), harnessArgs[], userScope, dropboxSource, dropboxFolder,
 #            resultsRoot, keepFailed, stagingDir }
 param(
     [Parameter(Mandatory)][string]$InputPath
@@ -32,6 +36,8 @@ $marker = 'Built by Yardstick Development Studio for live install tests.'
 $checkpointName = 'YDS-Clean'
 $guestRoot = 'C:\YDS'
 $guestPwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
+$testUser = 'ydsuser'
+$taskName = 'YDS install test'
 
 function Say([string]$Text) { Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Text) }
 function Send-Result($Result) { Write-Host ('YDS-RESULT ' + ($Result | ConvertTo-Json -Compress -Depth 4)) }
@@ -50,16 +56,47 @@ function Find-PowerShellYaml {
     } | Sort-Object Version -Descending | Select-Object -First 1
 }
 
-function Open-Guest($Vm, $Credential) {
+function Open-Guest($Vm, $Credential, [int]$Minutes = 5) {
     $started = Get-Date
     while ($true) {
         try {
             return New-PSSession -VMId $Vm.Id -Credential $Credential -ErrorAction Stop
         } catch {
             if ((Get-VM -Id $Vm.Id).State -ne 'Running') { throw "The VM stopped while starting (it is $((Get-VM -Id $Vm.Id).State))." }
-            if ((Get-Date) -gt $started.AddMinutes(5)) { throw "Could not connect to the VM over PowerShell Direct within 5 minutes: $($_.Exception.Message)" }
+            if ((Get-Date) -gt $started.AddMinutes($Minutes)) { throw "Could not connect to the VM over PowerShell Direct within $Minutes minutes: $($_.Exception.Message)" }
             Start-Sleep -Seconds 5
         }
+    }
+}
+
+function Get-BootTime($Session) {
+    Invoke-Command -Session $Session -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks }
+}
+
+# A session on the VM once it has restarted (its boot time changed).
+function Wait-Restart($Vm, $Credential, $Before, [int]$Minutes) {
+    $deadline = (Get-Date).AddMinutes($Minutes)
+    while ($true) {
+        Start-Sleep -Seconds 10
+        if ((Get-Date) -gt $deadline) { throw "The VM did not come back within $Minutes minutes of restarting." }
+        try { $candidate = Open-Guest $Vm $Credential 1 } catch { continue }
+        try { $after = Get-BootTime $candidate } catch { $after = $Before }
+        if ($after -ne $Before) { return $candidate }
+        Remove-PSSession $candidate -ErrorAction SilentlyContinue
+    }
+}
+
+# Waits until the standard user's desktop (explorer.exe) is running.
+function Wait-UserDesktop($Session, [int]$Minutes) {
+    $deadline = (Get-Date).AddMinutes($Minutes)
+    while ($true) {
+        $signedIn = Invoke-Command -Session $Session -ArgumentList $testUser -ScriptBlock {
+            param($user)
+            [bool](Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { "$($_.UserName)" -like "*\$user" })
+        }
+        if ($signedIn) { return }
+        if ((Get-Date) -gt $deadline) { throw "The standard user '$testUser' did not sign in to the VM within $Minutes minutes." }
+        Start-Sleep -Seconds 5
     }
 }
 
@@ -132,9 +169,12 @@ try {
         if ($hasPwsh) {
             $hasYaml = (& $pwsh -NoProfile -NonInteractive -Command "[bool](Get-Module -ListAvailable powershell-yaml | Where-Object Version -ge ([version]'0.4.12'))") -eq 'True'
         }
-        [pscustomobject]@{ pwsh = -not $hasPwsh; yaml = -not $hasYaml }
+        # User-scope recipes run as a standard user signed in to the desktop, as with Intune.
+        $winlogon = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        $hasUser = [bool](Get-LocalUser -Name $using:testUser -ErrorAction SilentlyContinue) -and ([string]$winlogon.DefaultUserName -eq $using:testUser)
+        [pscustomobject]@{ pwsh = -not $hasPwsh; yaml = -not $hasYaml; user = -not $hasUser }
     }
-    if ($needs.pwsh -or $needs.yaml) {
+    if ($needs.pwsh -or $needs.yaml -or $needs.user) {
         if ($needs.pwsh) {
             Say 'Installing PowerShell 7 in the VM (once; the clean checkpoint is saved again afterwards).'
             # The x64 zip: releases from 7.7 ship no MSI. Its hash must match the
@@ -177,14 +217,52 @@ try {
                 Write-Output "PowerShell $version"
             } | ForEach-Object { Say "Installed $_ in the VM." }
         }
-        $yaml = Find-PowerShellYaml
-        if (-not $yaml -or $yaml.Version -lt [version]'0.4.12') {
-            throw 'powershell-yaml 0.4.12 or later is not installed on this computer, so it cannot be copied into the VM. Install it (Install-Module powershell-yaml) and run the test again.'
+        if ($needs.yaml) {
+            $yaml = Find-PowerShellYaml
+            if (-not $yaml -or $yaml.Version -lt [version]'0.4.12') {
+                throw 'powershell-yaml 0.4.12 or later is not installed on this computer, so it cannot be copied into the VM. Install it (Install-Module powershell-yaml) and run the test again.'
+            }
+            Say "Installing powershell-yaml $($yaml.Version) in the VM."
+            $destination = "C:\Program Files\WindowsPowerShell\Modules\powershell-yaml\$($yaml.Version)"
+            Invoke-Command -Session $session -ArgumentList $destination -ScriptBlock { param($d) New-Item -ItemType Directory -Force -Path $d | Out-Null }
+            Copy-Item -ToSession $session -Path (Join-Path $yaml.ModuleBase '*') -Destination $destination -Recurse -Force
         }
-        Say "Installing powershell-yaml $($yaml.Version) in the VM."
-        $destination = "C:\Program Files\WindowsPowerShell\Modules\powershell-yaml\$($yaml.Version)"
-        Invoke-Command -Session $session -ArgumentList $destination -ScriptBlock { param($d) New-Item -ItemType Directory -Force -Path $d | Out-Null }
-        Copy-Item -ToSession $session -Path (Join-Path $yaml.ModuleBase '*') -Destination $destination -Recurse -Force
+        if ($needs.user) {
+            Say "Adding the standard user '$testUser' and signing the VM in as it (user-scope recipes run in its desktop, as with Intune)."
+            Invoke-Command -Session $session -ArgumentList $testUser -ScriptBlock {
+                param($user)
+                $ErrorActionPreference = 'Stop'
+                # A random password nobody needs: the VM signs in by itself and tasks run in that session.
+                $bytes = New-Object byte[] 24
+                [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+                $plain = 'Yd1!' + [Convert]::ToBase64String($bytes)
+                $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+                if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+                    Set-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true
+                } else {
+                    New-LocalUser -Name $user -Password $secure -PasswordNeverExpires -AccountNeverExpires -FullName 'YDS test user' -Description 'Standard user for user-scope install tests' | Out-Null
+                }
+                # Users only: never an administrator.
+                Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user -ErrorAction SilentlyContinue
+                $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+                Set-ItemProperty -Path $winlogon -Name AutoAdminLogon -Value '1'
+                Set-ItemProperty -Path $winlogon -Name DefaultUserName -Value $user
+                Set-ItemProperty -Path $winlogon -Name DefaultDomainName -Value $env:COMPUTERNAME
+                Set-ItemProperty -Path $winlogon -Name DefaultPassword -Value $plain
+                Remove-ItemProperty -Path $winlogon -Name AutoLogonCount -ErrorAction SilentlyContinue
+                # Straight to the desktop: no first-sign-in animation or privacy screens.
+                Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableFirstLogonAnimation -Value 0 -Type DWord
+                $oobe = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
+                New-Item -Path $oobe -Force | Out-Null
+                Set-ItemProperty -Path $oobe -Name DisablePrivacyExperience -Value 1 -Type DWord
+            }
+            Say 'Restarting the VM so it signs in as the standard user.'
+            $before = Get-BootTime $session
+            Invoke-Command -Session $session -ScriptBlock { Restart-Computer -Force }
+            Remove-PSSession $session
+            $session = Wait-Restart $vm $credential $before 15
+            Wait-UserDesktop $session 10
+        }
 
         Remove-PSSession $session
         $session = $null
@@ -225,6 +303,8 @@ try {
         param($root)
         if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $root | Out-Null
+        # The standard user runs user-scope tests from here and writes their results.
+        & icacls.exe $root /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
     }
     Copy-Item -ToSession $session -LiteralPath $zip -Destination "$guestRoot\workspace.zip"
     Invoke-Command -Session $session -ArgumentList $guestRoot -ScriptBlock {
@@ -246,15 +326,60 @@ try {
 
     # ---- the test -----------------------------------------------------------------
     $recipe = Join-Path "$guestRoot\Yardstick" ([string]$in.recipe)
-    $harnessArgs = @('-RecipePath', $recipe, '-ElevatedChild', '-RunRoot', "$guestRoot\Run", '-ArtifactsPath', "$guestRoot\Artifacts") + @($in.harnessArgs | ForEach-Object { [string]$_ })
-    Say 'Running the live install test in the VM.'
-    Invoke-Command -Session $session -ArgumentList $guestRoot, $guestPwsh, (, $harnessArgs) -ScriptBlock {
-        param($root, $pwsh, $arguments)
-        $env:NO_COLOR = '1'
-        & $pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$root\Yardstick\Tests\RecipeHarness\Invoke-RecipeInstallTest.ps1" @arguments 2>&1 | ForEach-Object { "$_" }
-        "YDS-HARNESS-EXIT $LASTEXITCODE"
-    } | ForEach-Object {
-        if ("$_" -like 'YDS-HARNESS-EXIT *') { $script:exitCode = [int]("$_".Substring(17)) } else { Write-Host $_ }
+    # System-scope recipes run as SYSTEM and user-scope ones as the signed-in standard
+    # user, unelevated, as the Intune Management Extension runs them.
+    $userScope = [bool]$in.userScope
+    $contextArg = if ($userScope) { '-NoElevate' } else { '-ElevatedChild' }
+    $harnessArgs = @('-RecipePath', $recipe, $contextArg, '-RunRoot', "$guestRoot\Run", '-ArtifactsPath', "$guestRoot\Artifacts") + @($in.harnessArgs | ForEach-Object { [string]$_ })
+    if ($userScope) {
+        Wait-UserDesktop $session 5
+        Say "Running the live install test in the VM as the signed-in standard user '$testUser'."
+    } else {
+        Say 'Running the live install test in the VM as SYSTEM.'
+    }
+    Invoke-Command -Session $session -ArgumentList $guestRoot, $guestPwsh, (, $harnessArgs), $taskName, $(if ($userScope) { $testUser } else { '' }) -ScriptBlock {
+        param($root, $pwsh, $arguments, $task, $user)
+        $ErrorActionPreference = 'Stop'
+        $arguments | ConvertTo-Json | Set-Content -LiteralPath "$root\harness-args.json" -Encoding UTF8
+        Remove-Item -LiteralPath "$root\harness.log", "$root\harness.exit" -Force -ErrorAction SilentlyContinue
+        # The task's own script: runs the harness, appends each line to the log, then writes the exit code.
+        Set-Content -LiteralPath "$root\run-harness.ps1" -Encoding UTF8 -Value @"
+`$env:NO_COLOR = '1'
+`$arguments = @(Get-Content -LiteralPath '$root\harness-args.json' -Raw | ConvertFrom-Json)
+& '$pwsh' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$root\Yardstick\Tests\RecipeHarness\Invoke-RecipeInstallTest.ps1' @arguments 2>&1 | ForEach-Object { Add-Content -LiteralPath '$root\harness.log' -Value "`$_" -Encoding UTF8 }
+Set-Content -LiteralPath '$root\harness.exit' -Value `$LASTEXITCODE
+"@
+        $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$root\run-harness.ps1`""
+        $principal = if ($user) {
+            New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$user" -LogonType Interactive -RunLevel Limited
+        } else {
+            New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        }
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12)
+        Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $task
+    }
+    $shown = 0
+    while ($null -eq $exitCode) {
+        Start-Sleep -Seconds 3
+        $poll = Invoke-Command -Session $session -ArgumentList $guestRoot, $taskName -ScriptBlock {
+            param($root, $task)
+            [pscustomobject]@{
+                lines = @(if (Test-Path -LiteralPath "$root\harness.log") { Get-Content -LiteralPath "$root\harness.log" -Encoding UTF8 })
+                exit  = if (Test-Path -LiteralPath "$root\harness.exit") { "$(Get-Content -LiteralPath "$root\harness.exit" -Raw)".Trim() } else { '' }
+                state = [string](Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue).State
+            }
+        }
+        $lines = @($poll.lines)
+        for ($i = $shown; $i -lt $lines.Count; $i++) { Write-Host $lines[$i] }
+        $shown = $lines.Count
+        if ($poll.exit -ne '') {
+            $exitCode = [int]$poll.exit
+        } elseif ($poll.state -ne 'Running' -and $poll.state -ne 'Queued') {
+            Start-Sleep -Seconds 3
+            $late = Invoke-Command -Session $session -ArgumentList $guestRoot -ScriptBlock { param($root) Test-Path -LiteralPath "$root\harness.exit" }
+            if (-not $late) { throw "The test task in the VM stopped without finishing (it is $($poll.state))." }
+        }
     }
 
     # ---- results ------------------------------------------------------------------

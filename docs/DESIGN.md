@@ -435,16 +435,24 @@ The script:
    zip from GitHub, refused unless its SHA-256 matches the release's `hashes.sha256` and the
    unpacked `pwsh.exe` is Authenticode-valid and signed by Microsoft (7.7 ships no MSI); `Yardstick.psd1`
    needs PowerShell 7) and copies `powershell-yaml` 0.4.12+ from this computer (looking in
-   PowerShell 7's module folders too), then saves `YDS-Clean` again (the new checkpoint before
-   the old one is removed) and prints `YDS-CHECKPOINT <unix>`, which updates `VmState`;
+   PowerShell 7's module folders too), and adds the standard local user `ydsuser` (Users only,
+   random password) as the automatic sign-in, with the first-sign-in animation and privacy screens
+   off, restarts and waits for its desktop. Then it saves `YDS-Clean` again (the new checkpoint
+   before the old one is removed) and prints `YDS-CHECKPOINT <unix>`, which updates `VmState`.
+   An existing VM converts on its next test, without a rebuild;
 4. copies the workspace without `.git`, `Artifacts`, `Temp`, `PackagerLogs` and logs (robocopy,
    then one zip over PowerShell Direct) to `C:\YDS\Yardstick`. For a `manualDownload` recipe
    (`manualDownloadFolder`, else its id, inherited from a `base` recipe too) it copies that
    folder of the software dropbox (resolved as Yardstick does) to `C:\YDS\Dropbox` and points
    the copy's `SoftwareDropbox` there, since the guest cannot reach this computer's share;
-5. runs `Invoke-RecipeInstallTest.ps1 -RecipePath … -ElevatedChild -RunRoot C:\YDS\Run` with
-   `pwsh` in the guest (as `ydsadmin`, elevated, so user-scope recipes install elevated there),
-   streaming its output into the job;
+5. runs `Invoke-RecipeInstallTest.ps1 -RecipePath … -RunRoot C:\YDS\Run` with `pwsh` in the
+   guest the way the Intune Management Extension would: from a scheduled task as SYSTEM
+   (`-ElevatedChild`) for a system-context recipe, or for `installExperience: user` (the Studio
+   sends `userScope`, from `harness::runs_elevated`) in `ydsuser`'s desktop session, unelevated
+   (`-NoElevate`), once that user is signed in. `C:\YDS` grants Users modify so it can write
+   there. The task's script appends each output line to `C:\YDS\harness.log` and writes the exit
+   code last; the host polls both every 3 seconds and streams the log into the job (PowerShell
+   Direct runs as `ydsadmin`, which is neither context);
 6. copies `C:\YDS\Run` to `Artifacts\RecipeHarness\_install-tests\<timestamp>` in the
    workspace, so `results::newest_run_since` and the rest of the checks read it as they read a
    test on this computer;
