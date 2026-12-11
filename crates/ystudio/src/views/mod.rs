@@ -126,31 +126,38 @@ pub fn recipe_header(app: &mut StudioApp, ui: &mut Ui) {
     let mut revert = false;
     let mut rename = false;
     let can_rename = r.location == RecipeLocation::Development && !r.read_only;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&r.id).monospace().size(24.0).strong());
-        if can_rename
-            && ui
-                .add(egui::Button::new("\u{E8AC}").frame(false))
-                .on_hover_text("Rename this recipe: its file name and id change together.")
-                .clicked()
-        {
-            rename = true;
-        }
-        match &r.location {
-            RecipeLocation::Development => theme::badge(ui, "development", theme::amber()),
-            RecipeLocation::Shipped(Some(group)) => theme::badge(ui, format!("shipped / {group}"), theme::grey()),
-            RecipeLocation::Shipped(None) => theme::badge(ui, "shipped", theme::grey()),
-        };
-        if r.dirty() {
-            theme::badge(ui, "unsaved", theme::amber());
-        }
-        if r.read_only {
-            theme::badge(ui, "read-only", theme::red());
-        }
-        recipe_status_badge(app, ui, &id);
-        tenant::status_badge(app, ui, &id);
+    // The name and badges wrap in what the buttons (measured last frame) leave,
+    // so a long badge moves to a second line instead of under the buttons.
+    let buttons_id = egui::Id::unique("recipe-header-buttons-width");
+    let buttons_width = ui.data(|d| d.get_temp::<f32>(buttons_id)).unwrap_or(280.0);
+    ui.horizontal(|ui| {
+        let left = egui::vec2((ui.available_width() - buttons_width - 16.0).max(160.0), ui.available_height());
+        ui.allocate_ui_with_layout(left, egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+            ui.label(RichText::new(&r.id).monospace().size(24.0).strong());
+            if can_rename
+                && ui
+                    .add(egui::Button::new("\u{E8AC}").frame(false))
+                    .on_hover_text("Rename this recipe: its file name and id change together.")
+                    .clicked()
+            {
+                rename = true;
+            }
+            match &r.location {
+                RecipeLocation::Development => theme::badge(ui, "development", theme::amber()),
+                RecipeLocation::Shipped(Some(group)) => theme::badge(ui, format!("shipped / {group}"), theme::grey()),
+                RecipeLocation::Shipped(None) => theme::badge(ui, "shipped", theme::grey()),
+            };
+            if r.dirty() {
+                theme::badge(ui, "unsaved", theme::amber());
+            }
+            if r.read_only {
+                theme::badge(ui, "read-only", theme::red());
+            }
+            recipe_status_badge(app, ui, &id);
+            tenant::status_badge(app, ui, &id);
+        });
         let r = app.recipe.as_ref().unwrap();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let buttons = ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             let blocked = matches!(r.conflict, Some(crate::app::DiskConflict::Changed { .. }));
             let saved = theme::primary(ui, r.dirty() && !r.read_only && !blocked, "\u{E74E}  Save  (Ctrl+S)");
             if blocked {
@@ -169,6 +176,8 @@ pub fn recipe_header(app: &mut StudioApp, ui: &mut Ui) {
                 open_external(&r.path);
             }
         });
+        let width = buttons.response.rect.width();
+        ui.data_mut(|d| d.insert_temp(buttons_id, width));
     });
     let mut goto = None;
     ui.horizontal_wrapped(|ui| {
@@ -602,6 +611,18 @@ mod tests {
         app.open_recipe(&path);
         app.view = View::Designer;
         (dir, app, path)
+    }
+
+    /// Long badges wrap under the name; Save and Revert never cover them.
+    #[test]
+    fn long_header_badges_wrap_beside_the_buttons() {
+        let (_dir, mut app, _path) = open_app();
+        app.verdicts.insert("app".into(), (ystudio_core::results::Verdict::DryRunPassed, "now".into()));
+        let r = app.recipe.as_mut().unwrap();
+        r.text.push('\n');
+        r.changed();
+        render(&mut app, "recipe-header-badges-min", crate::app::MIN_LAYOUT.x as u32, crate::app::MIN_LAYOUT.y as u32);
+        render(&mut app, "recipe-header-badges-wide", 1600, 900);
     }
 
     #[test]
