@@ -20,11 +20,14 @@ pub struct Options {
     pub live: bool,
     pub attempts: u32,
     consent: Consent,
+    /// Live tests in the test VM (true) or on this computer (false), as the
+    /// consent dialog chose; None follows the default (`views::vm::live_target`).
+    pub vm: Option<bool>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { live: true, attempts: 5, consent: Consent::None }
+        Self { live: true, attempts: 5, consent: Consent::None, vm: None }
     }
 }
 
@@ -105,11 +108,13 @@ struct TestJob {
     live: bool,
     /// Whether a recipe failure goes to a repair agent.
     repair: bool,
+    /// Where its live test runs, as its consent chose (see `Options::vm`).
+    vm: Option<bool>,
 }
 
 impl TestJob {
     fn new(target: Target, options: &Options, repair: bool) -> Self {
-        TestJob { target, attempt: 1, live: options.live && options.consent == Consent::Confirmed, repair }
+        TestJob { target, attempt: 1, live: options.live && options.consent == Consent::Confirmed, repair, vm: options.vm }
     }
 }
 
@@ -238,6 +243,8 @@ pub fn request(app: &mut StudioApp, request: Request) {
     }
     app.workflow.ack = false;
     app.workflow.contexts = contexts(app, &request);
+    // Each consent dialog starts from the default machine.
+    app.workflow.options.vm = None;
     app.workflow.request = Some(request);
 }
 
@@ -287,7 +294,7 @@ pub fn check_recipe(app: &mut StudioApp, id: &str, live: bool) {
         app.error("Finish the active test run and use a writable development workspace first.");
         return;
     }
-    let options = Options { live: false, attempts: app.workflow.options.attempts, consent: Consent::None };
+    let options = Options { live: false, attempts: app.workflow.options.attempts, consent: Consent::None, vm: None };
     enqueue(app, target, options, false, false);
 }
 
@@ -328,6 +335,18 @@ pub fn task_id(task: &AgentTask) -> Option<String> {
     }
 }
 
+/// The consent dialog's choice of machine, offered once the test VM is ready.
+/// Returns whether this run's live tests go to the VM.
+fn vm_choice(app: &mut StudioApp, ui: &mut egui::Ui) -> bool {
+    let ready = crate::views::vm::ready(app);
+    let due = crate::views::vm::updates_due(app);
+    let in_vm = crate::views::vm::choice_checkbox(ui, &app.settings.vm, ready, &mut app.workflow.options.vm, "Run live tests in the test VM");
+    if in_vm {
+        crate::views::vm::due_note(ui, due);
+    }
+    in_vm
+}
+
 pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
     let Some(request) = &app.workflow.request else { return };
     let shipped_only = |id: &str| app.ws.as_ref().is_some_and(|ws| !ws.development_recipe_path(id).is_file());
@@ -366,14 +385,26 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
             crate::views::settings::downloads_checkbox(app, ui);
         }
         if app.workflow.options.live {
-            let warning = if repairs {
-                "Live checks INSTALL and UNINSTALL real software on THIS machine, including repeated runs after repairs."
+            let in_vm = vm_choice(app, ui);
+            let again = if repairs { ", including repeated runs after repairs" } else { "" };
+            if in_vm {
+                ui.label(RichText::new(format!(
+                    "Live checks install and uninstall real software in the test VM '{}'{again}. Each starts from its clean checkpoint; nothing is installed on this computer.",
+                    app.settings.vm.name
+                )).color(theme::amber()));
+                ui.label(format!(
+                    "{}  One UAC prompt for Yardstick Development Studio appears when you start: a hidden elevated worker drives the VM and closes when this run ends.",
+                    crate::elevation::SHIELD
+                ));
             } else {
-                "Live checks INSTALL and UNINSTALL real software on THIS machine."
-            };
-            ui.label(RichText::new(warning).color(theme::red()));
+                ui.label(RichText::new(format!("Live checks INSTALL and UNINSTALL real software on THIS machine{again}.")).color(theme::red()));
+            }
             let contexts = app.workflow.contexts;
-            if contexts.elevated() {
+            if in_vm {
+                if repairs {
+                    ui.label("Recipes the repair agent edits are tested again in the VM without another prompt.");
+                }
+            } else if contexts.elevated() {
                 ui.label(format!(
                     "{}  One UAC prompt for Yardstick Development Studio appears when you start. A hidden elevated worker then runs the system-context live tests and closes when this run ends.",
                     crate::elevation::SHIELD
@@ -384,8 +415,12 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
             } else {
                 ui.label("Every listed recipe is user-scope, so live tests run unelevated with no UAC prompt.");
             }
-            ui.label(RichText::new(contexts.summary()).weak());
-            ui.label("No -Force or SkipUninstall: already-installed software may block full validation. Promotion and Intune deployment are never automatic.");
+            if in_vm {
+                ui.label("No -Force or SkipUninstall. Promotion and Intune deployment are never automatic.");
+            } else {
+                ui.label(RichText::new(contexts.summary()).weak());
+                ui.label("No -Force or SkipUninstall: already-installed software may block full validation. Promotion and Intune deployment are never automatic.");
+            }
             ui.checkbox(&mut app.workflow.ack, "I consent to live install/uninstall tests for all applications listed above.");
         }
         ui.horizontal(|ui| {
@@ -412,7 +447,8 @@ pub fn modal(app: &mut StudioApp, ctx: &egui::Context) {
             app.error(format!("Could not prepare the repairs: {e:#}"));
             return;
         }
-        if options.live && app.workflow.contexts.elevated() {
+        let in_vm = matches!(crate::views::vm::live_target(app, options.vm), Ok(ystudio_core::vm::TestTarget::Vm));
+        if options.live && (app.workflow.contexts.elevated() || in_vm) {
             crate::elevation::begin(app);
         }
         match request {
@@ -617,6 +653,32 @@ fn advance(app: &mut StudioApp) {
             app.workflow.run.as_mut().unwrap().step += 1;
             continue;
         }
+        let target = if step == Step::Live { crate::views::vm::live_target(app, job.vm) } else { Ok(ystudio_core::vm::TestTarget::ThisComputer) };
+        let target = match target {
+            Ok(target) => target,
+            Err(reason) => {
+                complete_current(app, false, format!("Blocked: {reason} The live test did not run."));
+                continue;
+            }
+        };
+        if step == Step::Live && target == ystudio_core::vm::TestTarget::Vm {
+            let proc = match crate::elevation::vm_test(app, &path, &InstallTestOptions::live()) {
+                crate::elevation::Live::Started(proc) => proc,
+                crate::elevation::Live::Waiting => {
+                    app.workflow.message = format!("{id}: waiting for UAC approval to run the live test in the test VM");
+                    app.workflow.run.as_mut().unwrap().waiting_elevation = true;
+                    return;
+                }
+                crate::elevation::Live::Blocked(reason) => {
+                    complete_current(app, false, format!("Blocked: {reason} The live test did not run in the test VM."));
+                    continue;
+                }
+            };
+            app.workflow.run.as_mut().unwrap().elevated = Some(true);
+            let job = app.add_job(*proc, JobKind::WorkflowHarness { step, recipe_id: id.clone() });
+            track(app, id, step, Some(job), " · test VM");
+            return;
+        }
         if step == Step::Live && harness::runs_elevated(&path) {
             let proc = match crate::elevation::install_test(app, &path) {
                 crate::elevation::Live::Started(proc) => proc,
@@ -693,6 +755,8 @@ fn environmental(text: &str) -> bool {
         "access is denied", "requires elevation", "elevation was cancelled", "user canceled", "user cancelled",
         "intunewin32app module is not", "no licensed installer", "no installer found in",
         "already installed", "already detected", "elevated worker ended", "refused by the elevated worker",
+        // The VM test script failed before or around the harness: the VM, not the recipe.
+        "yds-result {\"ok\":false",
         // manualDownload media the user has to stage: no agent can fix that.
         "no softwaredropbox path is configured", "nothing is staged in the software dropbox"].iter().any(|s| text.contains(s))
 }
@@ -1026,7 +1090,7 @@ pub(crate) mod tests {
 
     #[test]
     fn five_attempts_allow_exactly_four_repairs_and_never_repair_blockers() {
-        let mut job = TestJob { target: Target { id: "test".into(), items: Vec::new() }, attempt: 1, live: false, repair: true };
+        let mut job = TestJob { target: Target { id: "test".into(), items: Vec::new() }, attempt: 1, live: false, repair: true, vm: None };
         let mut run = Run {
             root: PathBuf::new(), queue: VecDeque::new(), current: Some(job.clone()), repairing: Vec::new(), repair_waiting: VecDeque::new(),
             options: Options::default(), resume_batch: false, parallel: 1, step: 0,
@@ -1253,6 +1317,125 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         assert!(app.workflow.message.contains("Validated"), "{}", app.workflow.message);
     }
 
+    fn ready_vm(app: &mut StudioApp, dir: &std::path::Path) {
+        let state = ystudio_core::vm::VmState {
+            vm_name: app.settings.vm.name.clone(),
+            vm_id: "id".into(),
+            checkpoint: ystudio_core::vm::CLEAN_CHECKPOINT.into(),
+            checkpoint_unix: 1_796_339_540,
+            os_build: "26300.9974".into(),
+            edition: "Windows 11 Enterprise 26H2".into(),
+        };
+        app.vm_ui = crate::views::vm::VmUiState::with_state_for_tests(Some(state), dir);
+    }
+
+    #[test]
+    fn a_ready_preferred_vm_takes_the_live_test_and_waits_for_uac() {
+        let (dir, mut app) = fake_app();
+        ready_vm(&mut app, dir.path());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.elevation = crate::elevation::State::Waiting { rx, since: std::time::Instant::now() };
+        start(&mut app, vec![Target { id: "app".into(), items: Vec::new() }], Options { consent: Consent::Confirmed, ..Options::default() }, false, false);
+        wait_for_uac_step(&mut app);
+        assert!(app.workflow.message.contains("in the test VM"), "{}", app.workflow.message);
+        assert_eq!(trace(&dir).last().map(String::as_str), Some("DryRun"), "nothing ran live on this computer");
+    }
+
+    #[test]
+    fn a_run_that_chose_the_vm_never_falls_back_to_this_computer() {
+        let (dir, mut app) = fake_app();
+        // Not built: the VM is not ready.
+        let options = Options { consent: Consent::Confirmed, vm: Some(true), ..Options::default() };
+        start(&mut app, vec![Target { id: "app".into(), items: Vec::new() }], options, false, false);
+        drain(&mut app);
+        assert!(app.workflow.message.contains("not ready") || app.status.text.contains("not ready"), "{} / {}", app.workflow.message, app.status.text);
+        assert_ne!(trace(&dir).last().map(String::as_str), Some("Live elevated"));
+        assert!(!trace(&dir).iter().any(|t| t.starts_with("Live")));
+    }
+
+    /// The Test tab with `app` open and its live consent given.
+    fn bench_live(app: &mut StudioApp, dir: &std::path::Path) {
+        app.open_recipe(&dir.join(r"Recipes\Development\app.yaml"));
+        app.bench.live_ack = true;
+    }
+
+    #[test]
+    fn the_test_tab_sends_its_live_test_to_a_ready_vm_and_waits_for_uac() {
+        let (dir, mut app) = fake_app();
+        ready_vm(&mut app, dir.path());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.elevation = crate::elevation::State::Waiting { rx, since: std::time::Instant::now() };
+        bench_live(&mut app, dir.path());
+        assert!(app.run_step(Step::Live));
+        assert!(app.bench.vm_pending.as_ref().is_some_and(|(id, _)| id == "app"));
+        assert_eq!(app.step_state("app", Step::Live), Some(StepState::Running));
+        assert!(app.jobs.is_empty(), "nothing runs on this computer");
+        // The pending test keeps the session from closing.
+        app.poll_for_tests();
+        assert!(crate::elevation::waiting(&app));
+        // A declined prompt fails the step instead of leaving it waiting.
+        app.elevation = crate::elevation::State::Unavailable("The UAC prompt was declined.".into());
+        app.poll_for_tests();
+        assert!(app.bench.vm_pending.is_none());
+        assert_eq!(app.step_state("app", Step::Live), Some(StepState::Fail));
+        assert!(app.status.text.contains("declined"), "{}", app.status.text);
+    }
+
+    #[test]
+    fn the_test_tab_never_moves_a_vm_test_to_this_computer() {
+        let (dir, mut app) = fake_app();
+        bench_live(&mut app, dir.path());
+        app.bench.vm = Some(true);
+        assert!(!app.run_step(Step::Live));
+        assert!(app.status.text.contains("not ready"), "{}", app.status.text);
+        assert!(app.jobs.is_empty());
+        // Choosing this computer over a ready VM runs the harness here.
+        ready_vm(&mut app, dir.path());
+        bench_live(&mut app, dir.path());
+        app.bench.vm = Some(false);
+        assert!(app.run_step(Step::Live));
+        assert!(app.bench.vm_pending.is_none());
+        assert_eq!(app.jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_test_tab_live_dialog_offers_the_ready_vm() {
+        let (dir, mut app) = fake_app();
+        app.open_recipe(&dir.path().join(r"Recipes\Development\app.yaml"));
+        app.view = crate::app::View::TestBench;
+        app.bench.live_modal = true;
+        ready_vm(&mut app, dir.path());
+        render(&mut app, "live-modal-vm", 1400, 900);
+        app.bench.vm = Some(false);
+        render(&mut app, "live-modal-this-computer", 1400, 900);
+    }
+
+    #[test]
+    fn the_consent_dialog_offers_the_ready_vm() {
+        let (dir, mut app) = fake_app();
+        app.workflow.request = Some(Request::BatchTests(vec![Target { id: "app".into(), items: Vec::new() }]));
+        render(&mut app, "consent-no-vm", 1400, 900);
+        ready_vm(&mut app, dir.path());
+        render(&mut app, "consent-vm", 1400, 900);
+        app.workflow.options.vm = Some(false);
+        render(&mut app, "consent-vm-unticked", 1400, 900);
+    }
+
+    #[test]
+    fn a_run_can_choose_this_computer_over_a_ready_vm() {
+        let (dir, mut app) = fake_app();
+        ready_vm(&mut app, dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.elevation = crate::elevation::State::Waiting { rx, since: std::time::Instant::now() };
+        let options = Options { consent: Consent::Confirmed, vm: Some(false), ..Options::default() };
+        start(&mut app, vec![Target { id: "app".into(), items: Vec::new() }], options, false, false);
+        wait_for_uac_step(&mut app);
+        assert!(!app.workflow.message.contains("test VM"), "{}", app.workflow.message);
+        tx.send(ystudio_core::elevation::Session::in_process(None)).unwrap();
+        drain(&mut app);
+        assert_eq!(trace(&dir).last().map(String::as_str), Some("Live elevated"));
+    }
+
     #[test]
     fn cancelling_while_waiting_for_uac_stops_the_run() {
         let (_dir, mut app) = fake_app();
@@ -1362,11 +1545,11 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
     fn a_joining_recipe_brings_its_own_live_consent() {
         let (_dir, mut app) = fake_app();
         app.workflow.fake_repairs = Some(Vec::new());
-        let consented = Options { live: true, consent: Consent::Confirmed, attempts: 2 };
+        let consented = Options { live: true, consent: Consent::Confirmed, attempts: 2, vm: None };
         start(&mut app, vec![Target { id: "broken".into(), items: Vec::new() }], consented.clone(), true, false);
         assert!(app.workflow.run.is_some());
         enqueue(&mut app, Target { id: "app".into(), items: Vec::new() }, Options { live: false, ..consented.clone() }, true, false);
-        enqueue(&mut app, Target { id: "user".into(), items: Vec::new() }, Options { live: true, consent: Consent::None, attempts: 2 }, false, false);
+        enqueue(&mut app, Target { id: "user".into(), items: Vec::new() }, Options { live: true, consent: Consent::None, attempts: 2, vm: None }, false, false);
         let run = app.workflow.run.as_ref().unwrap();
         let joined: Vec<(&str, bool, bool)> = run.queue.iter().map(|j| (j.target.id.as_str(), j.live, j.repair)).collect();
         assert_eq!(joined, [("app", false, true), ("user", false, false)]);
@@ -1510,7 +1693,7 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
         app.workflow.request = None;
         app.workflow.run = Some(Run {
             root: app.ws.as_ref().unwrap().root.clone(), queue: VecDeque::new(),
-            current: Some(TestJob { target: Target { id: "app".into(), items: Vec::new() }, attempt: 1, live: true, repair: false }),
+            current: Some(TestJob { target: Target { id: "app".into(), items: Vec::new() }, attempt: 1, live: true, repair: false, vm: None }),
             repairing: Vec::new(), repair_waiting: VecDeque::new(), parallel: 1,
             options: Options::default(), resume_batch: false, step: 5,
             stopped: false, cancelled: false, summary_dir: None, warned: false, elevated: None, waiting_elevation: true,

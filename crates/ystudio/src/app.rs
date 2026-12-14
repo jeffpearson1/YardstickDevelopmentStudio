@@ -153,6 +153,14 @@ pub enum JobKind {
     InstallTool,
     /// The read-only tenant connection check; `result` is the report it writes.
     TenantCheck { result: PathBuf },
+    /// The read-only test VM check of this computer; `result` is the report it writes.
+    VmCheck { result: PathBuf },
+    /// Building the test VM in the elevated worker; its result is its last output line.
+    VmBuild,
+    /// Installing Windows updates in the test VM in the elevated worker; its result is its last output line.
+    VmUpdate,
+    /// Moving the test VM to another folder in the elevated worker; its result is its last output line.
+    VmMove,
     /// A real Yardstick run of one recipe on the tenant. `dir` holds the staged
     /// overrides to put back when it ends; `result` is the report it writes.
     TenantRun { recipe_id: String, dir: PathBuf, result: PathBuf },
@@ -437,6 +445,7 @@ pub struct StudioApp {
     pub settings_ui: views::settings::SettingsState,
     pub setup: views::setup::SetupState,
     pub tenant_ui: views::tenant::TenantState,
+    pub vm_ui: views::vm::VmUiState,
     pub overrides_ui: views::overrides::OverridesState,
     pub tools: views::tools::ToolsState,
     /// The UAC prompt was just answered: bring the window back to the front,
@@ -459,6 +468,10 @@ pub struct BenchState {
     pub live_ack: bool,
     pub last_job: Option<u64>,
     pub last_run: Option<InstallRun>,
+    /// The live test dialog's choice of machine; None follows the default (`views::vm::live_target`).
+    pub vm: Option<bool>,
+    /// A live test for the test VM waiting for the elevated session: (recipe id, path).
+    pub vm_pending: Option<(String, PathBuf)>,
 }
 
 impl Default for BenchState {
@@ -472,6 +485,8 @@ impl Default for BenchState {
             live_ack: false,
             last_job: None,
             last_run: None,
+            vm: None,
+            vm_pending: None,
         }
     }
 }
@@ -498,7 +513,7 @@ impl StudioApp {
         let mut settings = Settings::default();
         settings.set_working_repo("test://no-network");
         let mut app = Self {
-            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), overrides_ui: Default::default(), settings,
+            home: views::home::HomeState::new(&settings), settings_ui: views::settings::SettingsState::new(&settings), setup: Default::default(), tenant_ui: Default::default(), vm_ui: Default::default(), overrides_ui: Default::default(), settings,
             ws: Some(ws), ws_error: None, view: View::Batch, recipes: Vec::new(),
             ws_cache: WsCache::default(), recipe: None, jobs: Vec::new(), next_job: 1,
             console_job: None, console_open: false, waker: Arc::new(|| {}),
@@ -542,6 +557,7 @@ impl StudioApp {
             settings_ui: views::settings::SettingsState::new(&settings),
             setup: Default::default(),
             tenant_ui: Default::default(),
+            vm_ui: Default::default(),
             overrides_ui: Default::default(),
             settings,
             ws: None,
@@ -1216,6 +1232,8 @@ impl StudioApp {
         }
         self.poll_scan();
         self.poll_git_status();
+        views::vm::poll(self);
+        self.poll_bench_vm();
         crate::elevation::poll(self);
         crate::workflow::poll(self);
         views::chat::poll(self);
@@ -1283,6 +1301,12 @@ impl StudioApp {
             crate::workflow::stop(self, true);
         } else if cancelled && matches!(kind, JobKind::Agent { batch_item: Some(_), .. }) {
             views::batch::stop_queue(self);
+        }
+        // A VM test that installed what the harness needs saved the clean checkpoint again.
+        if matches!(kind, JobKind::Harness { step: Step::Live, .. } | JobKind::WorkflowHarness { step: Step::Live, .. })
+            && let Some(unix) = ystudio_core::vm::recheckpointed(text.lines())
+        {
+            views::vm::checkpoint_saved(self, unix);
         }
         match kind {
             JobKind::Harness { step, recipe_id } => {
@@ -1481,6 +1505,10 @@ impl StudioApp {
             }
             JobKind::InstallTool => views::tools::install_finished(self, ok),
             JobKind::TenantCheck { result } => views::tenant::check_finished(self, ok, &result),
+            JobKind::VmCheck { result } => views::vm::check_finished(self, ok, &result),
+            JobKind::VmBuild => views::vm::build_finished(self, id),
+            JobKind::VmUpdate => views::vm::update_finished(self, id),
+            JobKind::VmMove => views::vm::move_finished(self, id),
             JobKind::TenantRun { recipe_id, dir, result } => views::tenant::run_finished(self, &recipe_id, &dir, &result, ok, started),
             JobKind::TenantRemove { recipe_id, result } => views::tenant::remove_finished(self, &recipe_id, ok, &result),
             JobKind::PluginStep { plugin, dir, step, result, purpose, .. } => {
@@ -1647,6 +1675,42 @@ impl StudioApp {
         }
     }
 
+    /// Starts the Test tab's live test in the test VM, or waits for the elevated
+    /// session it needs. Returns false if it could not start.
+    fn start_bench_vm(&mut self, id: String, path: PathBuf) -> bool {
+        // The VM starts clean, so -Force is never needed there; the worker refuses it.
+        let options = InstallTestOptions { force: false, ..self.bench.live_options.clone() };
+        match crate::elevation::vm_test(self, &path, &options) {
+            crate::elevation::Live::Started(proc) => {
+                let job = self.add_job(*proc, JobKind::Harness { step: Step::Live, recipe_id: id.clone() });
+                self.bench.steps.insert((id, Step::Live), StepState::Running);
+                self.bench.last_job = Some(job);
+                self.console_open = true;
+                true
+            }
+            crate::elevation::Live::Waiting => {
+                self.bench.steps.insert((id.clone(), Step::Live), StepState::Running);
+                self.bench.vm_pending = Some((id, path));
+                self.notify("Approve the UAC prompt to run the live test in the test VM.");
+                true
+            }
+            crate::elevation::Live::Blocked(reason) => {
+                self.bench.steps.insert((id, Step::Live), StepState::Fail);
+                self.error(format!("The live test did not run in the test VM: {reason}"));
+                false
+            }
+        }
+    }
+
+    /// Starts a Test tab VM test once the UAC prompt is answered.
+    fn poll_bench_vm(&mut self) {
+        if self.bench.vm_pending.is_none() || crate::elevation::waiting(self) {
+            return;
+        }
+        let (id, path) = self.bench.vm_pending.take().unwrap();
+        self.start_bench_vm(id, path);
+    }
+
     /// Runs one step against the open recipe. Returns false if it could not start.
     pub fn run_step(&mut self, step: Step) -> bool {
         let Some(r) = &self.recipe else { return false };
@@ -1678,8 +1742,18 @@ impl StudioApp {
         if self.recipe.as_ref().is_some_and(OpenRecipe::dirty) && !self.save_recipe() {
             return false;
         }
-        let Some(ws) = &self.ws else { return false };
         let path = self.recipe.as_ref().unwrap().path.clone();
+        if step == Step::Live {
+            match views::vm::live_target(self, self.bench.vm) {
+                Ok(ystudio_core::vm::TestTarget::Vm) => return self.start_bench_vm(id, path),
+                Ok(ystudio_core::vm::TestTarget::ThisComputer) => {}
+                Err(reason) => {
+                    self.error(format!("{reason} The live test did not run."));
+                    return false;
+                }
+            }
+        }
+        let Some(ws) = &self.ws else { return false };
         let action = match step {
             Step::Schema => harness::HarnessAction::Schema { recipe: path },
             Step::Download => harness::HarnessAction::Lab { recipe: path, stage: harness::LabStage::Download },
@@ -1837,11 +1911,19 @@ impl StudioApp {
             });
             let (label, color, path) = workspace.unwrap_or_else(|| ("No workspace".into(), theme::grey(), "Open…".into()));
             theme::badge(ui, label, color);
+            // The path gives way when the row is full: it gets what the items after it
+            // (measured last frame) leave, and is cut short with an ellipsis.
+            let trailing_id = egui::Id::unique("status-bar-trailing-width");
+            let trailing = ui.data(|d| d.get_temp::<f32>(trailing_id)).unwrap_or(0.0);
+            let path_width = (ui.available_width() - trailing - 8.0).max(80.0);
             // The folder's own actions live behind its path, so no page needs a workspace card.
-            egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new(path).weak()).frame_when_inactive(false))
-                .ui(ui, |ui| views::home::workspace_menu(self, ui))
-                .0
-                .on_hover_text("Open another folder, reload, or show this one in Explorer");
+            ui.allocate_ui(egui::vec2(path_width, 24.0), |ui| {
+                egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new(&path).weak()).frame_when_inactive(false).truncate())
+                    .ui(ui, |ui| views::home::workspace_menu(self, ui))
+                    .0
+                    .on_hover_text(format!("{path}\nOpen another folder, reload, or show this one in Explorer"));
+            });
+            let trailing_start = ui.cursor().min.x;
             views::branches::chip(self, ui);
             self.open_recipe_chip(ui);
             ui.separator();
@@ -1859,6 +1941,12 @@ impl StudioApp {
                 let paint = self.perf.paint_ms.map(|p| format!(", paint {p:.1} ms")).unwrap_or_default();
                 ui.label(RichText::new(format!("UI {:.1} ms (max {:.1}){paint}", self.perf.avg_ms, self.perf.max_ms)).weak())
                     .on_hover_text(format!("Time to build (and paint) the last frames, renderer: {}. Ctrl+Shift+P hides this.", self.perf.renderer));
+            }
+            // The status message truncates itself into whatever is left, so it is not counted.
+            let trailing_width = ui.cursor().min.x - trailing_start;
+            if (trailing_width - trailing).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(trailing_id, trailing_width));
+                ui.ctx().request_repaint();
             }
             if let Some(at) = self.status.at
                 && at.elapsed().as_secs() < 20
@@ -2377,6 +2465,7 @@ impl StudioApp {
         views::ylog::modal(self, &ctx);
         views::testbench::live_modal(self, &ctx);
         views::tenant::run_modal(self, &ctx);
+        views::vm::build_modal(self, &ctx);
         views::tenant::remove_dialog(self, &ctx);
         views::promote::modals(self, &ctx);
         crate::workflow::modal(self, &ctx);

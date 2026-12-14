@@ -200,17 +200,38 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
     let name = field("displayName").unwrap_or_else(|| r.id.clone());
     let mut start = false;
     let mut cancel = false;
+    let ready = crate::views::vm::ready(app);
+    let due = crate::views::vm::updates_due(app);
+    let vm_settings = app.settings.vm.clone();
+    let mut choice = app.bench.vm;
     let opts = &mut app.bench.live_options;
     egui::Modal::new(egui::Id::unique("live-modal")).show(ctx, |ui| {
         ui.set_max_width(560.0);
         ui.label(RichText::new("\u{E7BA}  Live install test").heading().color(theme::red()));
-        ui.label(format!(
-            "This downloads {name}, INSTALLS it on this machine, checks detection, UNINSTALLS it and looks for residue."
-        ));
+        let in_vm = crate::views::vm::choice_checkbox(ui, &vm_settings, ready, &mut choice, "Run the live test in the test VM");
+        if in_vm {
+            crate::views::vm::due_note(ui, due);
+        }
+        if in_vm {
+            ui.label(format!(
+                "This restores the test VM '{}' to its clean checkpoint, downloads {name}, INSTALLS it there, checks detection, \
+                 UNINSTALLS it and looks for residue, then restores the VM. Nothing is installed on this computer.",
+                vm_settings.name
+            ));
+        } else {
+            ui.label(format!(
+                "This downloads {name}, INSTALLS it on this machine, checks detection, UNINSTALLS it and looks for residue."
+            ));
+        }
         ui.add_space(6.0);
         egui::Grid::new("live-grid").num_columns(2).show(ui, |ui| {
             ui.label("Context");
-            ui.label(field("installExperience").unwrap_or_else(|| "system (default) - one UAC prompt".into()));
+            if in_vm {
+                let context = field("installExperience").unwrap_or_else(|| "system (default)".into());
+                ui.label(format!("{context}, as the VM's administrator - one UAC prompt to drive Hyper-V"));
+            } else {
+                ui.label(field("installExperience").unwrap_or_else(|| "system (default) - one UAC prompt".into()));
+            }
             ui.end_row();
             ui.label("Install");
             ui.label(RichText::new(field("installScript").or_else(|| field("powerShellInstallScript").map(|_| "powerShellInstallScript".into())).unwrap_or_default()).monospace());
@@ -222,7 +243,8 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
         ui.separator();
         ui.checkbox(&mut opts.include_reinstall, "Also test reinstall");
         ui.checkbox(&mut opts.skip_uninstall, "Skip uninstall (leaves the app installed - not a full validation)");
-        ui.checkbox(&mut opts.force, RichText::new("-Force: continue even if the app is already installed (may uninstall YOUR copy)").color(theme::amber()));
+        let force = egui::Checkbox::new(&mut opts.force, RichText::new("-Force: continue even if the app is already installed (may uninstall YOUR copy)").color(theme::amber()));
+        ui.add_enabled(!in_vm, force).on_disabled_hover_text("Not used in the VM: it starts clean, so nothing is installed already.");
         ui.horizontal(|ui| {
             ui.label("Install timeout (min)");
             ui.add(egui::DragValue::new(&mut opts.install_timeout_minutes).range(1..=240));
@@ -233,7 +255,8 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
             *opts = InstallTestOptions::live();
         }
         ui.separator();
-        ui.checkbox(&mut app.bench.live_ack, format!("I consent to installing and uninstalling {name} on this machine."));
+        let place = if in_vm { "in the test VM" } else { "on this machine" };
+        ui.checkbox(&mut app.bench.live_ack, format!("I consent to installing and uninstalling {name} {place}."));
         ui.horizontal(|ui| {
             if theme::primary(ui, app.bench.live_ack, RichText::new("Start live test")).clicked() {
                 start = true;
@@ -243,9 +266,11 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
             }
         });
     });
+    app.bench.vm = choice;
     if cancel {
         app.bench.live_modal = false;
         app.bench.live_ack = false;
+        app.bench.vm = None;
         app.bench.queue.clear();
     }
     if start {
@@ -254,5 +279,7 @@ pub fn live_modal(app: &mut StudioApp, ctx: &egui::Context) {
         app.bench.queue.clear();
         app.bench.queue_recipe = Some(id);
         app.run_step(Step::Live);
+        // The choice was for this test only.
+        app.bench.vm = None;
     }
 }

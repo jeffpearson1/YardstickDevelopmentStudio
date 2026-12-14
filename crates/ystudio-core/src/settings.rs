@@ -69,6 +69,8 @@ pub struct Settings {
     /// The developer's own recipe overrides, for every recipe and per recipe
     /// (see `overrides`). Applied to tenant runs; never written to a Yardstick folder.
     pub overrides: crate::overrides::StudioOverrides,
+    /// The Hyper-V virtual machine live install tests run in (see `vm`).
+    pub vm: crate::vm::VmSettings,
 }
 
 /// What happens to the app a tenant validation run creates.
@@ -234,6 +236,7 @@ impl Default for Settings {
             agent_prompt_history: Vec::new(),
             tenant: TenantSettings::default(),
             overrides: crate::overrides::StudioOverrides::default(),
+            vm: crate::vm::VmSettings::default(),
         }
     }
 }

@@ -42,6 +42,8 @@ yardstick-studio.exe
     │                    input), and the command that connects a clone to Intune
     ├─ tenant/run.rs     the run (one Yardstick command, temporary override staged and restored), removal of the
     │                    one test app a run recorded, and the informational `tenant-validated.json` ledger
+    ├─ vm.rs             the Hyper-V test VM: its settings, the record of the built VM (`VmState`), which machine a
+    │                    live test uses (`default_target`), and a read-only, unelevated check of this computer
     ├─ git.rs            git clone/fetch/pull (ff-only) and ahead/behind status; finds git after a PATH refresh
     ├─ update.rs         self-update: latest GitHub release, SHA-256-verified MSI download, install-and-relaunch helper
     ├─ plugin.rs         plugins: plugin.yaml manifest + validation, zip install/update/uninstall with integrity
@@ -303,11 +305,14 @@ repair attempt, user-scope recipes continue, and *Retry elevation* asks again. A
 badge and a line above the run's progress show the session state; batch items show which
 step is running and, once done, whether the live test ran elevated.
 
-The worker accepts exactly two requests over its pipe: run an install test for one recipe
-file, or cancel one. It reopens the workspace with the Studio's production and trusted
+The worker accepts six requests over its pipe: run an install test for one recipe
+file, build (or rebuild) the test VM, install its Windows updates, move it to another folder, run a live test in it (all under
+*Test machine*), or cancel one. For an install test it reopens the workspace with the Studio's production and trusted
 folder lists, accepts only `pwsh.exe`/`powershell.exe`, refuses `-Force`, and rebuilds the
 command itself through `harness::build`, so the core's production and path refusals still
-apply. It never runs a command line it is sent. Two one-way pipes are used because
+apply. For a VM build, update or test it checks the request again (`vm::test_input` for a test,
+`vm::check_replace_id` for a rebuild's VM id) and
+runs the script embedded in its own executable. It never runs a command line it is sent. Two one-way pipes are used because
 synchronous reads and writes on a single handle serialise. Both pipes allow one instance
 (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and local clients only. The Studio checks the client's
 PID against the process it launched. The worker checks the server's PID against its
@@ -321,6 +326,186 @@ Both extraction and authoring prompts prefer authoritative vendor internet downl
 Shared-media links are preserved as fallback context, not used as the vendor start page.
 `manualDownload: true` is appropriate only when legitimate unattended vendor downloads are
 unavailable, with the reason and attempted sources documented by the agent.
+
+### Test machine (`vm.rs`)
+
+Live install tests can run in a Hyper-V Windows 11 virtual machine instead of on the Studio's own
+computer, so nothing a recipe installs stays behind. The VM is built once from volume-license media
+the user provides (an ISO; the Studio never downloads Windows), kept up to date, and saved as the
+`YDS-Clean` checkpoint. Every live test restores that checkpoint first.
+
+- **Settings (`VmSettings`).** The ISO and the edition in it (by image name; default
+  `Windows 11 Enterprise`), the VM's name and folder (default
+  `%ProgramData%\YardstickStudio\VMs`), processors, memory and disk (Windows 11's minimums are
+  enforced: 2, 4 GB, 64 GB), the NAT network (a private `/16`–`/29`; default `192.168.250.0/24`),
+  whether to keep a checkpoint after a failed test, and the update reminder (default 7 days). The
+  name, folder, disk, network and edition are fixed once the VM is built, so a change cannot
+  orphan it.
+- **Editions in the ISO (`vm::iso`).** Mounting an ISO needs administrator rights on Windows
+  Server, so the card reads the editions straight from the file: UDF from the anchor at sector 256
+  to `sources\install.wim` (or `install.esd`; Windows media's ISO 9660 side holds only a readme),
+  then the WIM header's XML resource, mapped across the file's extents. The ISO is treated as
+  untrusted: every offset is bounds-checked, the folder and XML sizes are capped, and only
+  recorded short/long/inline extents are followed. The 64-bit editions fill a dropdown when there
+  are several; choosing an ISO that lacks the current edition switches to Enterprise, else its
+  first edition. A note says that some Intune policies need Enterprise or Education.
+- **The VM record (`VmState`).** `%APPDATA%\YardstickStudio\vm\state.json`, written by the
+  Studio from the result an elevated build or maintenance reports: the VM's name and Hyper-V id, its checkpoint and
+  when it was taken, and the guest's edition and build. The unelevated Studio cannot ask Hyper-V
+  itself (every Hyper-V cmdlet needs administrator rights), so this record is what it shows.
+  A record that names another VM than the settings, or has no clean checkpoint, is not ready.
+- **Default target.** `default_target` picks the VM when it is ready and *Run live tests in the VM
+  once it is ready* is on (the default). With it off, tests run on this computer and the VM is a
+  per-run choice.
+- **Check this computer.** An embedded script (`vm/check.ps1`, run with `-File` and a JSON input,
+  like the tenant preflight) reads, unelevated, whether Hyper-V's service and module are present,
+  whether the user is an administrator, processors, free memory, free space on the VM folder's drive,
+  the ISO, and whether the NAT network overlaps an address this computer already uses. It never
+  calls a Hyper-V cmdlet and changes nothing.
+
+**Building the VM.** *Build the VM…* (offered while no VM is recorded; *Rebuild…* replaces it, below) opens a confirmation that
+lists the VM, the edition, the folder and the switch and NAT network it adds, and asks the user
+to acknowledge the change to this computer. Confirming starts the elevated session (one UAC
+prompt); `views::vm::poll` then sends the worker a `VmBuild` request. A pending or running build
+counts as using the session, so it stays open until the build ends; the status-bar badge says
+the worker is building the VM.
+
+The worker locks `%ProgramData%\YardstickStudio\Worker` to SYSTEM and Administrators
+(`vm::secure_dir`: owner Administrators, inheritance removed, applied to what is already there),
+writes the embedded `vm/build.ps1` and its input into a per-job folder there, runs it with
+Windows PowerShell 5.1 (the DISM cmdlets are unreliable in PowerShell 7), and deletes the folder
+when it ends. An unelevated process therefore cannot swap the script between writing and running.
+The script:
+
+1. creates the internal switch (gateway: the network's first address on the host adapter) and
+   the `NetNat` for the configured prefix, if missing; any other switch or NAT is left alone, and
+   a non-internal switch of the same name is refused;
+2. mounts the ISO read-only, picks the image named in the settings (one it does not have is
+   refused with the editions it found; a non-x64 one is refused too), creates the dynamic VHDX (GPT: EFI, MSR, Windows), applies the
+   image, runs `bcdboot /f UEFI`, and writes `Windows\Panther\unattend.xml`: computer name (the VM
+   name cut to 15 characters), the image's language, this computer's time zone, OOBE skipped, a
+   local administrator `ydsadmin` with a random password, and automatic sign-in;
+3. saves that credential with `Export-Clixml` (DPAPI, this user only) in the locked folder;
+4. creates a Generation 2 VM with static memory, Secure Boot (`MicrosoftWindows`), a vTPM with a
+   local key protector, Standard checkpoints, automatic checkpoints off and the guest service
+   interface on, and starts it;
+5. waits (up to 45 minutes) until PowerShell Direct reaches the desktop, then over PowerShell
+   Direct sets the guest's static address (the network's second address) and this computer's DNS
+   servers, turns off automatic updates by policy (the Studio installs them), stops sleep, sets
+   the execution policy to RemoteSigned, removes the unattend file, checks internet access, copies
+   `powershell-yaml` from this computer, and tries KMS activation (reported, never required);
+6. lets Windows settle for a minute and takes the `YDS-Clean` checkpoint with the VM running.
+
+It ends with `YDS-RESULT {json}` on stdout. The Studio reads that line from the job's output (it
+cannot read the locked folder) and writes `VmState`. A failure after the VM exists leaves it
+turned off for inspection; the next build removes a VM that carries the Studio's note and has no
+`YDS-Clean` checkpoint, and a VM folder only when it holds the Studio's `yds-build.txt` marker.
+Restoring a Standard checkpoint taken while running leaves the VM *Saved* (verified on Server
+2025), so tests restore and then start it, resuming in seconds.
+
+Known trade-offs: the guest signs in automatically and its autologon password sits in its own
+registry, which is acceptable for an isolated, disposable test machine; a build cancelled mid-way
+may leave the ISO mounted.
+
+**Rebuilding.** Once a VM is recorded, *Rebuild…* opens the same confirmation, which says it
+first removes the VM with all its checkpoints (failed-test ones included). The `VmBuild`
+request then carries the recorded Hyper-V id (`replaceId`; the Studio and the worker both refuse
+anything but a GUID). The script removes a VM that has `YDS-Clean` only when it carries the
+Studio's note *and* has that id; another VM of the same name is still refused. A rebuild that
+fails after removing the VM says `"replaced": true`, and the Studio forgets its record. The build
+takes the same per-VM mutex as tests and updates, so it never removes a VM in use.
+
+**Running a live test in the VM.** The automatic checks' live step goes to the VM when
+`views::vm::live_target` says so: the run's own choice (`workflow::Options::vm`, set by the
+consent dialog's *Run live tests in the test VM* box, which appears once the VM is ready and is
+ticked when *Use it for live tests* is on), else the default target. A run that chose the VM is
+blocked, never moved to this computer, if the VM is no longer ready: its consent covered the VM.
+The dialog's warning names the VM instead of this machine. Every Hyper-V step needs the worker,
+so a VM run asks for elevation whatever the recipes' contexts; the worker gets a `VmTest`
+request (workspace, recipe, options, VM settings), rebuilds the input with `vm::test_input`
+(refusing a production workspace, a recipe outside the workspace, dry runs and `-Force`), and
+runs the embedded `vm/test.ps1` from a per-job folder in its locked folder, as for the build.
+The script:
+
+1. takes a per-VM global mutex, so two Studio windows never share the VM;
+2. checks the VM carries the Studio's note and has `YDS-Clean`, restores it (turning the VM off
+   only when it is running: a *Saved* VM restores as it is), starts it, opens a PowerShell
+   Direct session with the saved credential, and sets the guest's clock from this computer's;
+3. once per clean checkpoint, when the guest lacks them: installs PowerShell 7 (the latest x64
+   zip from GitHub, refused unless its SHA-256 matches the release's `hashes.sha256` and the
+   unpacked `pwsh.exe` is Authenticode-valid and signed by Microsoft (7.7 ships no MSI); `Yardstick.psd1`
+   needs PowerShell 7) and copies `powershell-yaml` 0.4.12+ from this computer (looking in
+   PowerShell 7's module folders too), and adds the standard local user `ydsuser` (Users only,
+   random password) as the automatic sign-in, with the first-sign-in animation and privacy screens
+   off, restarts and waits for its desktop. Then it saves `YDS-Clean` again (the new checkpoint
+   before the old one is removed) and prints `YDS-CHECKPOINT <unix>`, which updates `VmState`.
+   An existing VM converts on its next test, without a rebuild;
+4. copies the workspace without `.git`, `Artifacts`, `Temp`, `PackagerLogs` and logs (robocopy,
+   then one zip over PowerShell Direct) to `C:\YDS\Yardstick`. For a `manualDownload` recipe
+   (`manualDownloadFolder`, else its id, inherited from a `base` recipe too) it copies that
+   folder of the software dropbox (resolved as Yardstick does) to `C:\YDS\Dropbox` and points
+   the copy's `SoftwareDropbox` there, since the guest cannot reach this computer's share;
+5. runs `Invoke-RecipeInstallTest.ps1 -RecipePath … -RunRoot C:\YDS\Run` with `pwsh` in the
+   guest the way the Intune Management Extension would: from a scheduled task as SYSTEM
+   (`-ElevatedChild`) for a system-context recipe, or for `installExperience: user` (the Studio
+   sends `userScope`, from `harness::runs_elevated`) in `ydsuser`'s desktop session, unelevated
+   (`-NoElevate`), once that user is signed in. `C:\YDS` grants Users modify so it can write
+   there. The task's script appends each output line to `C:\YDS\harness.log` and writes the exit
+   code last; the host polls both every 3 seconds and streams the log into the job (PowerShell
+   Direct runs as `ydsadmin`, which is neither context);
+6. copies `C:\YDS\Run` to `Artifacts\RecipeHarness\_install-tests\<timestamp>` in the
+   workspace, so `results::newest_run_since` and the rest of the checks read it as they read a
+   test on this computer;
+7. if the harness failed and *Keep a checkpoint of the VM as the test left it* is on, saves
+   `YDS-Failed-<timestamp>` (deleting those is left to the user, in Hyper-V Manager);
+8. always turns the VM off and restores `YDS-Clean`, so it waits *Saved* and clean, and ends with
+   `YDS-RESULT {json}`. A script failure's `YDS-RESULT {"ok":false…}` counts as environmental,
+   so it never goes to a repair agent.
+
+The Test tab's *Live* button (and chat's `/live`, which opens it) does the same: its dialog has
+*Run the live test in the test VM* (its choice lasts for that test), words its warning and consent
+for the VM, and greys out `-Force`, which the worker refuses there. A VM test it starts while the
+UAC prompt is up waits in `BenchState::vm_pending` and starts when the session is ready, or
+fails the step if elevation is declined; a pending or running Test tab live test keeps the
+session open.
+
+**Moving the VM.** Once the VM is built, the VM folder setting cannot be edited directly;
+after that its button is *Move…*. The chosen folder is checked (`vm::check_move_target`: a full
+local path, not a share, not the current folder), a confirmation shows from and to, and the
+worker gets a `VmMove` request (the VM settings and the new folder), which it checks again and
+runs the embedded `vm/move.ps1`. The script takes the per-VM mutex, checks the Studio's note,
+refuses a non-empty `<to>\<name>`, adds up the VM's configuration, disk, checkpoint and smart
+paging folders and refuses a drive without that much plus 5 GB free, then runs
+`Move-VMStorage -DestinationStoragePath <to>\<name>` (which moves a running, saved or off VM),
+moves `yds-build.txt` along and removes the old folder once it holds no files. Its
+`YDS-RESULT {ok, folder}` sets the VM folder setting.
+
+**Updating the VM.** Builds turn the guest's automatic updates off by policy (`NoAutoUpdate`),
+so the clean checkpoint stays fixed between updates the user starts. Once the checkpoint is older
+than the reminder setting, the Test machine card says updates are due and both live-test consent
+dialogs add a note under the VM box. *Install updates now* (offered while the VM is ready) starts
+the elevated session and sends a `VmUpdate` request (the VM settings; only the name is used).
+The worker runs the embedded `vm/update.ps1` from a per-job folder in its locked folder, which:
+
+1. takes the per-VM mutex (tests wait for an update and the reverse), checks the Studio's note,
+   restores `YDS-Clean`, starts the VM and sets its clock;
+2. in rounds (at most 8, each up to 3 hours): writes a round script to `C:\YDS\Update` in the
+   guest and runs it as SYSTEM from a scheduled task, because Windows Update's COM API refuses to
+   download or install for a remote session such as PowerShell Direct. The round searches
+   `IsInstalled=0 and IsHidden=0 and Type='Software'` (quality, security, .NET and Defender
+   definition updates; not drivers), skips updates that ask for input, accepts EULAs, downloads,
+   installs and writes its log and a `result.json`. The host streams the log into the job every
+   10 seconds. A round that needs a restart restarts the guest and waits (up to 45 minutes) for a
+   new boot time over PowerShell Direct. It stops when a search finds nothing, and fails when a
+   round installs nothing and needs no restart;
+3. removes the task and folder, reads the guest's build, lets Windows settle for a minute and
+   saves `YDS-Clean` again (the new checkpoint first), printing `YDS-CHECKPOINT <unix>` and
+   `YDS-RESULT {ok, vmId, checkpointUnix, osBuild, installed, failed[]}`;
+4. always restores `YDS-Clean` at the end. A failure leaves the old checkpoint untouched.
+
+`views::vm::update_finished` applies the result to `VmState` only when its `vmId` is the recorded
+one. Both scripts finish a checkpoint save that was interrupted between removing the old
+`YDS-Clean` and renaming `YDS-Clean-new`.
 
 ### Importing a Yardstick log (`ylog.rs`)
 

@@ -6,7 +6,9 @@
 //! pipe handle serialise. Each side checks the process id at the other end, and
 //! the worker also checks that its peer is this same executable, so no other
 //! process can drive it. The worker only runs install tests, which it rebuilds
-//! itself through [`harness::build`]; it never runs a command line it is sent.
+//! itself through [`harness::build`], and builds the test VM and runs live tests
+//! in it with the scripts embedded in this executable (see `vm`); it never runs
+//! a command line it is sent.
 //! Closing the Studio's end stops the worker and any test it is running.
 
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::harness::{self, Consent, HarnessAction, InstallTestOptions};
 use crate::process::{Feed, ProcessSpec, RunningProcess, Stream, Waker};
 use crate::settings::Settings;
+use crate::vm::{self, VmSettings};
 use crate::workspace::Workspace;
 
 pub const WORKER_ARG: &str = "--elevated-worker";
@@ -44,6 +47,35 @@ enum Request {
         pwsh: PathBuf,
         recipe: PathBuf,
         options: InstallTestOptions,
+    },
+    /// Builds the test VM from these settings with the embedded build script.
+    /// A rebuild names the recorded VM's id, which the script may replace.
+    VmBuild {
+        job: u64,
+        settings: VmSettings,
+        #[serde(default)]
+        replace_id: Option<String>,
+    },
+    /// Installs Windows updates in the test VM and saves its clean checkpoint again.
+    VmUpdate {
+        job: u64,
+        settings: VmSettings,
+    },
+    /// Moves the test VM from the settings' folder to `to`.
+    VmMove {
+        job: u64,
+        settings: VmSettings,
+        to: PathBuf,
+    },
+    /// Runs one live install test in the test VM with the embedded test script.
+    VmTest {
+        job: u64,
+        workspace: PathBuf,
+        production_paths: Vec<PathBuf>,
+        trusted_dev_paths: Vec<PathBuf>,
+        recipe: PathBuf,
+        options: InstallTestOptions,
+        settings: VmSettings,
     },
     Cancel {
         job: u64,
@@ -121,6 +153,75 @@ impl Session {
         // Built here as well, for the same refusals and a readable log line.
         let action = HarnessAction::InstallTest { recipes: vec![recipe.to_path_buf()], options: options.clone() };
         let spec = harness::build(ws, &action, Consent::Confirmed, &pwsh)?;
+        let (workspace, recipe, options) = (ws.root.clone(), recipe.to_path_buf(), options.clone());
+        let (production_paths, trusted_dev_paths) = (settings.production_paths.clone(), settings.trusted_dev_paths.clone());
+        self.start(spec, waker, |job| Request::InstallTest { job, workspace, production_paths, trusted_dev_paths, pwsh, recipe, options })
+    }
+
+    /// Builds the test VM in the worker. The caller must have the user's
+    /// confirmation; the worker checks the settings again.
+    /// `replace_id` is the recorded VM's id for a rebuild.
+    pub fn vm_build(&self, settings: &VmSettings, replace_id: Option<&str>, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        vm::ensure_usable(settings, "build the test VM")?;
+        if let Some(id) = replace_id {
+            vm::check_replace_id(id)?;
+        }
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Build test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded build script)");
+        let settings = settings.clone();
+        let replace_id = replace_id.map(str::to_string);
+        self.start(spec, waker, |job| Request::VmBuild { job, settings, replace_id })
+    }
+
+    /// Installs Windows updates in the test VM and saves its clean checkpoint
+    /// again. The caller must have the user's go-ahead.
+    pub fn vm_update(&self, settings: &VmSettings, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        vm::ensure_named(settings, "update the test VM")?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Update test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir()).arg("(the Studio's embedded update script)");
+        let settings = settings.clone();
+        self.start(spec, waker, |job| Request::VmUpdate { job, settings })
+    }
+
+    /// Moves the test VM to the folder `to`. The caller must have the user's
+    /// confirmation; the worker checks the request again.
+    pub fn vm_move(&self, settings: &VmSettings, to: &Path, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        vm::check_move_target(settings, to)?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Move test VM {}", settings.name), vm::windows_powershell(), &std::env::temp_dir())
+            .arg("(the Studio's embedded move script)")
+            .arg(to.to_string_lossy());
+        let (settings, to) = (settings.clone(), to.to_path_buf());
+        self.start(spec, waker, |job| Request::VmMove { job, settings, to })
+    }
+
+    /// Runs a live install test in the test VM. Consent is the caller's, as for
+    /// [`Self::install_test`]; the worker checks the request again.
+    pub fn vm_test(&self, ws: &Workspace, recipe: &Path, options: &InstallTestOptions, settings: &Settings, waker: Option<Waker>) -> Result<RunningProcess> {
+        if !self.alive() {
+            bail!("The elevated session has ended.");
+        }
+        let input = vm::test_input(&settings.vm, ws, recipe, options)?;
+        // For the console only: the worker builds the real command.
+        let spec = ProcessSpec::new(format!("Live test {} in {}", harness::recipe_id(recipe), settings.vm.name), vm::windows_powershell(), &ws.root)
+            .arg("(the Studio's embedded VM test script)")
+            .arg(input.recipe);
+        let (workspace, recipe, options, vm_settings) = (ws.root.clone(), recipe.to_path_buf(), options.clone(), settings.vm.clone());
+        let (production_paths, trusted_dev_paths) = (settings.production_paths.clone(), settings.trusted_dev_paths.clone());
+        self.start(spec, waker, |job| Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings: vm_settings })
+    }
+
+    /// Registers a remote job and sends its request.
+    fn start(&self, spec: ProcessSpec, waker: Option<Waker>, request: impl FnOnce(u64) -> Request) -> Result<RunningProcess> {
         let job = self.next_job.fetch_add(1, Ordering::SeqCst);
         // Weak, so finished jobs kept in the console do not hold the pipe open.
         let requests = Arc::downgrade(&self.requests);
@@ -130,16 +231,7 @@ impl Session {
             }
         }));
         self.feeds.lock().unwrap().insert(job, feed);
-        let request = Request::InstallTest {
-            job,
-            workspace: ws.root.clone(),
-            production_paths: settings.production_paths.clone(),
-            trusted_dev_paths: settings.trusted_dev_paths.clone(),
-            pwsh,
-            recipe: recipe.to_path_buf(),
-            options: options.clone(),
-        };
-        if let Err(e) = send(&self.requests, &request) {
+        if let Err(e) = send(&self.requests, &request(job)) {
             self.feeds.lock().unwrap().remove(&job);
             bail!("Could not reach the elevated worker: {e}");
         }
@@ -260,27 +352,31 @@ pub fn serve(base: &str, studio_pid: u32) -> Result<()> {
         }
     });
 
-    // (job, process, log lines already forwarded)
-    let mut jobs: Vec<(u64, RunningProcess, usize)> = Vec::new();
+    let mut jobs: Vec<WorkerJob> = Vec::new();
     let mut connected = true;
     let mut gone_at = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Request::InstallTest { job, workspace, production_paths, trusted_dev_paths, pwsh, recipe, options }) => {
-                let started = prepare(&workspace, &production_paths, &trusted_dev_paths, &pwsh, &recipe, options)
-                    .and_then(|spec| RunningProcess::spawn(spec, None));
-                match started {
-                    // Skip the command echo: the Studio logs its own.
-                    Ok(proc) => jobs.push((job, proc, 1)),
-                    Err(e) => {
-                        connected &= reply(&mut replies, &Reply::Line { job, stderr: true, text: format!("{REFUSED} {e:#}") });
-                        connected &= reply(&mut replies, &Reply::Exit { job, code: Some(1) });
-                    }
-                }
+                let prepared = prepare(&workspace, &production_paths, &trusted_dev_paths, &pwsh, &recipe, options).map(|spec| (spec, None));
+                connected &= launch(&mut jobs, &mut replies, job, prepared);
+            }
+            Ok(Request::VmBuild { job, settings, replace_id }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_build(&settings, replace_id.as_deref(), job));
+            }
+            Ok(Request::VmUpdate { job, settings }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_update(&settings, job));
+            }
+            Ok(Request::VmMove { job, settings, to }) => {
+                connected &= launch(&mut jobs, &mut replies, job, prepare_vm_move(&settings, &to, job));
+            }
+            Ok(Request::VmTest { job, workspace, production_paths, trusted_dev_paths, recipe, options, settings }) => {
+                let prepared = prepare_vm_test(&workspace, &production_paths, &trusted_dev_paths, &recipe, &options, &settings, job);
+                connected &= launch(&mut jobs, &mut replies, job, prepared);
             }
             Ok(Request::Cancel { job }) => {
-                for (_, proc, _) in jobs.iter_mut().filter(|(j, _, _)| *j == job) {
-                    proc.cancel();
+                for j in jobs.iter_mut().filter(|j| j.job == job) {
+                    j.proc.cancel();
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -288,26 +384,54 @@ pub fn serve(base: &str, studio_pid: u32) -> Result<()> {
         }
         if !connected && gone_at.is_none() {
             gone_at = Some(Instant::now());
-            for (_, proc, _) in &mut jobs {
-                proc.cancel();
+            for j in &mut jobs {
+                j.proc.cancel();
             }
         }
-        for (job, proc, sent) in &mut jobs {
-            proc.poll();
-            for line in &proc.lines[*sent..] {
+        for j in &mut jobs {
+            j.proc.poll();
+            for line in &j.proc.lines[j.sent..] {
                 if line.stream != Stream::Studio && connected {
-                    connected &= reply(&mut replies, &Reply::Line { job: *job, stderr: line.stream == Stream::Stderr, text: line.text.clone() });
+                    connected &= reply(&mut replies, &Reply::Line { job: j.job, stderr: line.stream == Stream::Stderr, text: line.text.clone() });
                 }
             }
-            *sent = proc.lines.len();
-            if !proc.is_running() && connected {
-                connected &= reply(&mut replies, &Reply::Exit { job: *job, code: proc.exit.flatten() });
+            j.sent = j.proc.lines.len();
+            if !j.proc.is_running() {
+                if connected {
+                    connected &= reply(&mut replies, &Reply::Exit { job: j.job, code: j.proc.exit.flatten() });
+                }
+                if let Some(dir) = &j.cleanup {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
             }
         }
-        jobs.retain(|(_, proc, _)| proc.is_running());
+        jobs.retain(|j| j.proc.is_running());
         if !connected && (jobs.is_empty() || gone_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30))) {
             return Ok(());
         }
+    }
+}
+
+/// A process the worker is running for the Studio.
+struct WorkerJob {
+    job: u64,
+    proc: RunningProcess,
+    /// Log lines already forwarded.
+    sent: usize,
+    /// A folder of the worker's own to delete when the process ends.
+    cleanup: Option<PathBuf>,
+}
+
+/// Starts a prepared command, or reports why it was refused. False once the Studio has gone.
+fn launch(jobs: &mut Vec<WorkerJob>, replies: &mut File, job: u64, prepared: Result<(ProcessSpec, Option<PathBuf>)>) -> bool {
+    let started = prepared.and_then(|(spec, cleanup)| RunningProcess::spawn(spec, None).map(|proc| (proc, cleanup)));
+    match started {
+        // Skip the command echo: the Studio logs its own.
+        Ok((proc, cleanup)) => {
+            jobs.push(WorkerJob { job, proc, sent: 1, cleanup });
+            true
+        }
+        Err(e) => reply(replies, &Reply::Line { job, stderr: true, text: format!("{REFUSED} {e:#}") }) && reply(replies, &Reply::Exit { job, code: Some(1) }),
     }
 }
 
@@ -333,6 +457,64 @@ fn prepare(workspace: &Path, production: &[PathBuf], trusted: &[PathBuf], pwsh: 
     options.elevated_child = true;
     let action = HarnessAction::InstallTest { recipes: vec![recipe.to_path_buf()], options };
     harness::build(&ws, &action, Consent::Confirmed, pwsh)
+}
+
+/// The VM build, written into a folder of the worker's own that only SYSTEM and
+/// Administrators can change, so nothing unelevated can swap the script.
+fn prepare_vm_build(settings: &VmSettings, replace_id: Option<&str>, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    vm::ensure_usable(settings, "build the test VM")?;
+    if let Some(id) = replace_id {
+        vm::check_replace_id(id)?;
+    }
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("build-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::build_spec(settings, &dir, &vm::credential_path(&base, &settings.name), replace_id)?;
+    Ok((spec, Some(dir)))
+}
+
+/// A VM move, written into a folder of the worker's own, like the build.
+fn prepare_vm_move(settings: &VmSettings, to: &Path, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    vm::check_move_target(settings, to)?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("move-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::move_spec(settings, to, &dir)?;
+    Ok((spec, Some(dir)))
+}
+
+/// A VM update, written into a folder of the worker's own, like the build.
+fn prepare_vm_update(settings: &VmSettings, job: u64) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    vm::ensure_named(settings, "update the test VM")?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("update-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::update_spec(settings, &dir, &vm::credential_path(&base, &settings.name))?;
+    Ok((spec, Some(dir)))
+}
+
+/// A live test in the VM, checked again here and written into a folder of the
+/// worker's own, like the build.
+fn prepare_vm_test(
+    workspace: &Path,
+    production: &[PathBuf],
+    trusted: &[PathBuf],
+    recipe: &Path,
+    options: &InstallTestOptions,
+    settings: &VmSettings,
+    job: u64,
+) -> Result<(ProcessSpec, Option<PathBuf>)> {
+    let ws = Workspace::open(workspace, production, trusted)?;
+    let input = vm::test_input(settings, &ws, recipe, options)?;
+    let base = vm::worker_dir();
+    vm::secure_dir(&base)?;
+    let dir = base.join(format!("test-{}-{job}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec = vm::test_spec(&input, &dir, &vm::credential_path(&base, &settings.name))?;
+    Ok((spec, Some(dir)))
 }
 
 // ---- Win32 -----------------------------------------------------------------
@@ -611,6 +793,61 @@ exit 3
         wait(&mut p, |p| !p.is_running());
         assert!(p.cancelled);
 
+        // The worker checks VM settings again, whatever the Studio sent.
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmBuild { job, settings: VmSettings::default(), replace_id: None }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("Choose the Windows 11 ISO"), "{}", p.text());
+        assert!(session.vm_build(&VmSettings::default(), None, None).is_err(), "the Studio side refuses too");
+
+        // A rebuild may only name a VM id, and an update a usable VM name.
+        let iso = d.path().join("win11.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let usable = VmSettings { media: Some(iso), folder: d.path().join("vms"), ..VmSettings::default() };
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmBuild { job, settings: usable.clone(), replace_id: Some("OtherVm".into()) }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("not a Hyper-V VM id"), "{}", p.text());
+        assert!(session.vm_build(&usable, Some("OtherVm"), None).is_err(), "the Studio side refuses too");
+        let unnamed = VmSettings { name: "..".into(), ..VmSettings::default() };
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmUpdate { job, settings: unnamed.clone() }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("Cannot update the test VM"), "{}", p.text());
+        assert!(session.vm_update(&unnamed, None).is_err(), "the Studio side refuses too");
+        // And a move to a network share.
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        send(&session.requests, &Request::VmMove { job, settings: VmSettings::default(), to: PathBuf::from(r"\\server\VMs") }).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("network share"), "{}", p.text());
+        assert!(session.vm_move(&VmSettings::default(), Path::new(r"\\server\VMs"), None).is_err(), "the Studio side refuses too");
+
+        // So does a VM test, sent straight down the pipe.
+        let (mut p, feed) = RunningProcess::remote(ProcessSpec::new("vm", "powershell.exe", d.path()), "elevated", None, Box::new(|| {}));
+        let job = session.next_job.fetch_add(1, Ordering::SeqCst);
+        session.feeds.lock().unwrap().insert(job, feed);
+        let request = Request::VmTest {
+            job,
+            workspace: ws.root.clone(),
+            production_paths: Vec::new(),
+            trusted_dev_paths: Vec::new(),
+            recipe: recipe("app"),
+            options: InstallTestOptions::dry_run(),
+            settings: VmSettings::default(),
+        };
+        send(&session.requests, &request).unwrap();
+        wait(&mut p, |p| !p.is_running());
+        assert!(p.text().contains(REFUSED) && p.text().contains("Dry runs stay"), "{}", p.text());
+        assert!(session.vm_test(&ws, &recipe("app"), &InstallTestOptions::dry_run(), &settings, None).is_err(), "the Studio side refuses too");
+
         let mut p = session.install_test(&ws, &recipe("slow"), &InstallTestOptions::live(), &settings, None).unwrap();
         wait(&mut p, |p| p.lines.iter().any(|l| l.text.contains("recipe=slow")));
         assert_eq!(session.running(), 1);
@@ -631,6 +868,22 @@ exit 3
 
     #[test]
     fn protocol_round_trips() {
+        let request = Request::VmBuild { job: 3, settings: VmSettings::default(), replace_id: Some("0b7e1c2d-3a4b-4c5d-8e9f-0123456789ab".into()) };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmUpdate { job: 5, settings: VmSettings::default() };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmMove { job: 6, settings: VmSettings::default(), to: PathBuf::from(r"D:\VMs") };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
+        let request = Request::VmTest {
+            job: 4,
+            workspace: PathBuf::from(r"C:\ws"),
+            production_paths: vec![PathBuf::from(r"C:\prod")],
+            trusted_dev_paths: Vec::new(),
+            recipe: PathBuf::from(r"C:\ws\Recipes\Development\app.yaml"),
+            options: InstallTestOptions::live(),
+            settings: VmSettings::default(),
+        };
+        assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
         let reply = Reply::Line { job: 2, stderr: true, text: "x".into() };
         assert_eq!(serde_json::from_str::<Reply>(&serde_json::to_string(&reply).unwrap()).unwrap(), reply);
         assert!(new_base().chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
