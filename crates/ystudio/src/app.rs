@@ -80,42 +80,7 @@ impl View {
     pub const NAV_PLUGINS_AT: usize = 5;
 }
 
-/// Test Bench pipeline steps, cheapest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Step {
-    Lint,
-    Schema,
-    Download,
-    Package,
-    DryRun,
-    Live,
-}
-
-impl Step {
-    pub const ALL: [Step; 6] = [Step::Lint, Step::Schema, Step::Download, Step::Package, Step::DryRun, Step::Live];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Step::Lint => "Studio lint",
-            Step::Schema => "Schema validation",
-            Step::Download => "Lab: download",
-            Step::Package => "Lab: package",
-            Step::DryRun => "Install test (dry run)",
-            Step::Live => "Install test (LIVE)",
-        }
-    }
-
-    pub fn detail(self) -> &'static str {
-        match self {
-            Step::Lint => "Instant in-process checks ported from Test-RecipeSchema plus skill rules.",
-            Step::Schema => "Test-RecipeSchema.ps1 - the authoritative validator.",
-            Step::Download => "Invoke-RecipeLab.ps1 -Stage Download: runs the scripts and downloads the payload.",
-            Step::Package => "Invoke-RecipeLab.ps1 -Stage Package: builds the .intunewin (needs IntuneWin32App).",
-            Step::DryRun => "Invoke-RecipeInstallTest.ps1 -WhatIf -NoElevate -DiscardInstaller: everything except install/uninstall.",
-            Step::Live => "Installs, detects, uninstalls and checks residue on THIS machine. Needs your consent.",
-        }
-    }
-}
+pub use ystudio_core::pipeline::Step;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {
@@ -457,6 +422,17 @@ pub struct StudioApp {
     pub plugins_ui: views::plugins::ManagerState,
     /// The window had the keyboard focus last frame.
     was_focused: bool,
+    /// When the validation ledger and the install-test runs folder last
+    /// changed, as of the last read: `yds-cli` writes both while the Studio is open.
+    runs_stamp: RunsStamp,
+}
+
+type RunsStamp = (Option<SystemTime>, Option<SystemTime>);
+
+fn runs_stamp(ws: &Workspace) -> RunsStamp {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let artifacts = &ws.layout.harness_artifacts;
+    (modified(&Ledger::path(artifacts)), modified(&artifacts.join("_install-tests")))
 }
 
 pub struct BenchState {
@@ -525,7 +501,7 @@ impl StudioApp {
             batch: Default::default(), icons: Default::default(), runs_ui: Default::default(),
             docs: Default::default(), promote: Default::default(), update: Default::default(), workflow: Default::default(),
             elevation: Default::default(), tools: views::tools::ToolsState::fixed(), refocus: false,
-            plugins: Default::default(), plugins_ui: Default::default(), was_focused: true,
+            plugins: Default::default(), plugins_ui: Default::default(), was_focused: true, runs_stamp: (None, None),
         };
         app.refresh_recipes();
         app
@@ -604,6 +580,7 @@ impl StudioApp {
             plugins: crate::plugins::Host::load(&ystudio_core::plugin::default_dir()),
             plugins_ui: Default::default(),
             was_focused: true,
+            runs_stamp: (None, None),
         };
         theme::install_fonts(egui_ctx);
         app.apply_theme(egui_ctx);
@@ -1032,6 +1009,9 @@ impl StudioApp {
     /// Keeps `runs` and `ledger` and derives each recipe's latest verdict.
     /// The caller refreshes [`Self::completion`].
     fn apply_runs(&mut self, runs: Vec<InstallRun>, ledger: Ledger) {
+        if let Some(ws) = &self.ws {
+            self.runs_stamp = runs_stamp(ws);
+        }
         self.runs = runs;
         self.ledger = ledger;
         self.verdicts.clear();
@@ -2416,6 +2396,10 @@ impl StudioApp {
         let refocused = focused && !std::mem::replace(&mut self.was_focused, focused);
         self.was_focused = focused;
         self.check_recipe_on_disk(refocused);
+        // A test run from the command line meanwhile: new runs, a new validation.
+        if refocused && self.ws.as_ref().is_some_and(|ws| runs_stamp(ws) != self.runs_stamp) {
+            self.refresh_runs();
+        }
         views::update::poll(self);
         views::plugins::poll(self);
         views::overrides::poll(self);

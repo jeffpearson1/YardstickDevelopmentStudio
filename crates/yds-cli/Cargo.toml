@@ -1,0 +1,22 @@
+[package]
+name = "yds-cli"
+description = "Yardstick Development Studio from the command line: lint, test and validate recipes, for people and agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yds-cli"
+path = "src/main.rs"
+
+[dependencies]
+ystudio-core = { path = "../ystudio-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

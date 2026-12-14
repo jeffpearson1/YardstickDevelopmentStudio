@@ -62,6 +62,20 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and the safety model.
   Setup can install a missing one with winget and check that it is signed in.
 - Optional: the GitHub CLI (`gh`), to open pull requests directly from Publish.
 
+## Command line
+
+`yds-cli` runs the same checks from a terminal, so you or an agent can test, validate and publish a
+recipe without the window:
+
+```powershell
+yds-cli test discord --live   # safe checks, then the live install test (asks for UAC approval)
+yds-cli publish discord       # pull request with the test evidence, once validated
+```
+
+Every live test still asks for UAC approval, and `publish` and `tenant` refuse a recipe that has
+not passed its live install test as it is now. See [docs/CLI.md](docs/CLI.md) for the commands, the
+JSON output and the exit codes.
+
 ## Tenant validation (optional)
 
 Off by default. The live install test proves a recipe on this PC, but only a run against a tenant shows how
@@ -159,8 +173,9 @@ The installer is a per-machine x64 MSI built with [WiX Toolset](https://wixtools
 5.0.2, which is MS-RL licensed. WiX 6 and later charge an Open Source Maintenance Fee, so
 the version is pinned. The first run downloads WiX, checks its SHA-256, and unpacks it into
 `.tools\`. This needs no admin rights and installs nothing system-wide. The executable only
-uses DLLs that ship with Windows, so the MSI installs just `yardstick-studio.exe` and
-`LICENSE.txt` into `Program Files\Yardstick Development Studio`, plus a Start menu shortcut.
+uses DLLs that ship with Windows, so the MSI installs just `yardstick-studio.exe`, `yds-cli.exe`
+and `LICENSE.txt` into `Program Files\Yardstick Development Studio`, plus a Start menu shortcut,
+and adds that folder to the system `PATH` for `yds-cli` (removed again on uninstall).
 
 | Task | Command |
 | --- | --- |

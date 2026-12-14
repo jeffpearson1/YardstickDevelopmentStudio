@@ -4581,6 +4581,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "yds-cli"
+version = "0.15.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "winresource",
+ "ystudio-core",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

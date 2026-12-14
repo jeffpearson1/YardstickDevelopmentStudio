@@ -553,6 +553,8 @@ pub enum TenantStatus {
 pub struct TenantLedger {
     path: PathBuf,
     records: BTreeMap<String, TenantRecord>,
+    /// Ids changed since loading: `yds-cli` writes this ledger too.
+    changed: std::collections::BTreeSet<String>,
 }
 
 impl TenantLedger {
@@ -563,14 +565,12 @@ impl TenantLedger {
     pub fn load(harness_artifacts: &Path) -> Self {
         let path = Self::path(harness_artifacts);
         let records = crate::read_text(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        TenantLedger { path, records }
+        TenantLedger { path, records, changed: Default::default() }
     }
 
-    pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(&self.path, serde_json::to_string_pretty(&self.records)?).with_context(|| format!("writing {}", self.path.display()))
+    /// Saves this copy's changes, keeping what another process saved meanwhile.
+    pub fn save(&mut self) -> Result<()> {
+        crate::validation::save_merged(&self.path, &mut self.records, &mut self.changed)
     }
 
     pub fn get(&self, id: &str) -> Option<&TenantRecord> {
@@ -603,6 +603,7 @@ impl TenantLedger {
             problem: result.problems.first().cloned().unwrap_or_default(),
         };
         self.records.insert(id.to_lowercase(), record);
+        self.changed.insert(id.to_lowercase());
         Ok(true)
     }
 
@@ -611,6 +612,7 @@ impl TenantLedger {
         match self.records.get_mut(&id.to_lowercase()) {
             Some(r) if !r.removed => {
                 r.removed = true;
+                self.changed.insert(id.to_lowercase());
                 true
             }
             _ => false,

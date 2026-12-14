@@ -16,6 +16,7 @@ pub mod intake;
 pub mod lint;
 pub mod overrides;
 pub mod site_overrides;
+pub mod pipeline;
 pub mod plugin;
 pub mod prereqs;
 pub mod process;

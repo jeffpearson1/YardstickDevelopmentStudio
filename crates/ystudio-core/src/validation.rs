@@ -5,7 +5,7 @@
 //! The Studio keeps its own ledger beside the harness evidence: a recipe is
 //! complete only while its file still hashes to what was tested.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -47,6 +47,9 @@ pub struct Ledger {
     path: PathBuf,
     /// Keyed by lower-case recipe id.
     records: BTreeMap<String, Record>,
+    /// Ids this copy recorded since it was loaded. The Studio and `yds-cli`
+    /// both write the ledger, so a save keeps the other's records.
+    changed: BTreeSet<String>,
 }
 
 impl Ledger {
@@ -59,14 +62,13 @@ impl Ledger {
     pub fn load(harness_artifacts: &Path) -> Self {
         let path = Self::path(harness_artifacts);
         let records = crate::read_text(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Ledger { path, records }
+        Ledger { path, records, changed: BTreeSet::new() }
     }
 
-    pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(&self.path, serde_json::to_string_pretty(&self.records)?).with_context(|| format!("writing {}", self.path.display()))
+    /// Writes this copy's new records over what is on disk now, keeping
+    /// records another process saved meanwhile, and takes those in.
+    pub fn save(&mut self) -> Result<()> {
+        save_merged(&self.path, &mut self.records, &mut self.changed)
     }
 
     pub fn get(&self, id: &str) -> Option<&Record> {
@@ -91,6 +93,7 @@ impl Ledger {
             summary_dir,
         };
         self.records.insert(id.to_lowercase(), record);
+        self.changed.insert(id.to_lowercase());
         Ok(true)
     }
 
@@ -105,6 +108,30 @@ impl Ledger {
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.records.keys().map(String::as_str)
     }
+}
+
+/// Writes the `changed` entries of `records` over the JSON map at `path` as it
+/// is now, keeping entries another process saved meanwhile, and takes those
+/// into `records`. The file is replaced whole, so a reader never sees half of it.
+pub(crate) fn save_merged<T>(path: &Path, records: &mut BTreeMap<String, T>, changed: &mut BTreeSet<String>) -> Result<()>
+where
+    T: Serialize + serde::de::DeserializeOwned + Clone,
+{
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut merged: BTreeMap<String, T> = crate::read_text(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    for id in changed.iter() {
+        if let Some(record) = records.get(id) {
+            merged.insert(id.clone(), record.clone());
+        }
+    }
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_string_pretty(&merged)?).with_context(|| format!("writing {}", temp.display()))?;
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+    *records = merged;
+    changed.clear();
+    Ok(())
 }
 
 /// SHA-256 of a recipe, ignoring a UTF-8 BOM and CRLF/LF differences so a git
@@ -178,6 +205,26 @@ mod tests {
         assert!(ledger.completion("obsidian", &recipe).is_complete());
         std::fs::write(&recipe, "id: obsidian\nversion: 2\n").unwrap();
         assert!(matches!(ledger.completion("obsidian", &recipe), Completion::Changed(_)));
+    }
+
+    /// The Studio and `yds-cli` each hold a copy; neither save loses the other's record.
+    #[test]
+    fn two_writers_keep_each_others_records() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a.yaml"), d.path().join("b.yaml"));
+        std::fs::write(&a, "id: a\n").unwrap();
+        std::fs::write(&b, "id: b\n").unwrap();
+        let started = SystemTime::now() + Duration::from_secs(1);
+        let mut studio = Ledger::load(d.path());
+        let mut cli = Ledger::load(d.path());
+        assert!(cli.record("b", &b, started, Verdict::Validated, "t1", None).unwrap());
+        cli.save().unwrap();
+        assert!(studio.record("a", &a, started, Verdict::Validated, "t2", None).unwrap());
+        studio.save().unwrap();
+        assert!(studio.completion("b", &b).is_complete(), "the save takes in the other's record");
+        let on_disk = Ledger::load(d.path());
+        assert!(on_disk.completion("a", &a).is_complete() && on_disk.completion("b", &b).is_complete());
+        assert!(std::fs::read_dir(d.path().join("_studio")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     }
 
     #[test]

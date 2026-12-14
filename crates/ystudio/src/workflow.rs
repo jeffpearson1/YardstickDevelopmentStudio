@@ -7,10 +7,11 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, RichText, Ui};
 use ystudio_core::agent::{self, AgentTask, Snapshot};
-use ystudio_core::harness::{self, Consent, HarnessAction, InstallTestOptions, LabStage};
+use ystudio_core::harness::{self, Consent, InstallTestOptions};
+use ystudio_core::pipeline::{evidence_passes, last_error};
 use ystudio_core::intake::BatchCheck;
 use ystudio_core::lint::{self, Severity};
-use ystudio_core::results::{self, RecipeResult, Verdict};
+use ystudio_core::results::{self, Verdict};
 
 use crate::app::{JobKind, Step, StepState, StudioApp};
 use crate::theme;
@@ -697,15 +698,7 @@ fn advance(app: &mut StudioApp) {
             track(app, id, step, Some(job), " · elevated session");
             return;
         }
-        let action = match step {
-            Step::Schema => HarnessAction::Schema { recipe: path },
-            Step::Download => HarnessAction::Lab { recipe: path, stage: LabStage::Download },
-            Step::Package => HarnessAction::Lab { recipe: path, stage: LabStage::Package },
-            Step::DryRun => HarnessAction::InstallTest { recipes: vec![path], options: InstallTestOptions::dry_run() },
-            // User scope: the harness must never raise a UAC prompt of its own.
-            Step::Live => HarnessAction::InstallTest { recipes: vec![path], options: InstallTestOptions { no_elevate: true, ..InstallTestOptions::live() } },
-            Step::Lint => unreachable!(),
-        };
+        let action = step.action(&path).expect("lint ran above");
         let Some(ws) = &app.ws else { return };
         let spec = match harness::build(ws, &action, consent, &app.pwsh()) {
             Ok(spec) => spec,
@@ -737,15 +730,6 @@ fn track(app: &mut StudioApp, id: String, step: Step, job: Option<u64>, context:
     } else {
         complete_current(app, false, "Could not start the harness; check the console.".into());
         advance(app);
-    }
-}
-
-/// A zero exit code is not sufficient: dry/live runs must contain matching, fresh evidence.
-fn evidence_passes(step: Step, ok: bool, result: Option<&RecipeResult>) -> bool {
-    ok && match step {
-        Step::Live => result.is_some_and(|r| matches!(r.verdict(), Verdict::Validated | Verdict::ValidatedWithWarnings)),
-        Step::DryRun => result.is_some_and(|r| r.verdict() == Verdict::DryRunPassed),
-        _ => true,
     }
 }
 
@@ -803,13 +787,6 @@ pub fn harness_finished(app: &mut StudioApp, step: Step, id: &str, ok: bool, sta
 }
 
 /// The most telling output line: the last one mentioning an error, else the last one.
-fn last_error(text: &str) -> String {
-    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("> ") && !l.starts_with("Exited with code"));
-    let lines: Vec<&str> = lines.collect();
-    let line = lines.iter().rev().find(|l| l.to_ascii_lowercase().contains("error")).or(lines.last());
-    line.map_or_else(|| "no output".into(), |l| l.to_string())
-}
-
 /// The current recipe failed a check. `evidence` is the full record for the
 /// repair agent; `summary` is one line for status messages and batch notes.
 fn fail(app: &mut StudioApp, evidence: String, summary: String, blocker: bool) {
@@ -1058,6 +1035,7 @@ pub fn progress(app: &mut StudioApp, ui: &mut Ui) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ystudio_core::results::RecipeResult;
 
     #[test]
     fn live_requires_complete_matching_evidence_and_successful_exit() {
