@@ -60,6 +60,8 @@ Push-Location $root
 try {
     $exe = Join-Path $root 'target\release\yardstick-studio.exe'
     if (-not (Test-Path $exe)) { throw "Release build not found at $exe. Run .\build.ps1 -Task installer." }
+    $cliExe = Join-Path $root 'target\release\yds-cli.exe'
+    if (-not (Test-Path $cliExe)) { throw "Release build of the command line not found at $cliExe. Run .\build.ps1 -Task installer." }
 
     $cargo = Get-Content (Join-Path $root 'Cargo.toml') -Raw
     if ($cargo -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)') {
@@ -87,6 +89,7 @@ try {
         -ext WixToolset.UI.wixext `
         -d "Version=$version" `
         -d "Exe=$exe" `
+        -d "CliExe=$cliExe" `
         -d "RepoRoot=$root" `
         -d "Assets=$(Join-Path $root 'assets\branding')" `
         -d "InstallerDir=$PSScriptRoot" `

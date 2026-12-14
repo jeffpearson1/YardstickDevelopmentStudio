@@ -17,7 +17,8 @@
 ## Architecture
 
 ```
-yardstick-studio.exe
+yardstick-studio.exe, yds-cli.exe
+├─ crates/yds-cli        the command line (docs/CLI.md): status, develop, lint, test, publish, tenant
 ├─ crates/ystudio        GUI (eframe/egui 0.37; wgpu, or a CPU renderer without a GPU)
 │   ├─ main.rs           renderer selection, window icon
 │   ├─ soft/             winit + softbuffer runner and parallel damage-tracking rasterizer
@@ -49,6 +50,8 @@ yardstick-studio.exe
     ├─ plugin.rs         plugins: plugin.yaml manifest + validation, zip install/update/uninstall with integrity
     │                    records, work items, hash-bound approvals, step runs (pwsh -File with input/result JSON)
     ├─ results.rs        parses _install-tests/<ts>/summary.json into verdicts and phases
+    ├─ pipeline.rs       the checks in order (lint, schema, lab, dry run, live), their harness commands, and
+    │                    how a finished step is judged from its exit code and the harness's evidence
     ├─ agent.rs          prompt (guardrails + task), CLI command and model list for Copilot CLI / Claude Code / Codex
     ├─ chat.rs           conversations: one per recipe, turns in the CLI's own saved session, status, saved threads
     ├─ ylog.rs           reading a Yardstick log (YLog.log) with Yardstick's own parser; failures, their kind, evidence
@@ -527,12 +530,20 @@ asks for a *Repair with agent* run: each recipe is tested first (shipped ones co
 evidence also carries the production failure (`batch::log_evidence`). *Add to list* only adds them; a
 Fix sent from the chat then carries the same lines.
 
-**A command-line front end (to do).** The import, the conversations and the agent scheduling are all
-meant to be driven from a future `yds` command line as well as the window: `ylog` (parse command,
-report, classification, evidence) and `chat` (threads, sessions, outcomes, the saved files) are
-already headless in `ystudio-core`; the test coordinator and agent slots still live in the GUI crate
-(`workflow.rs`) and move to the core when the CLI is written. Files the two could share (conversations,
-working lists) are written through a temporary file; a lock for concurrent writers comes with the CLI.
+**The command line.** `yds-cli` (`crates/yds-cli`, [CLI.md](CLI.md)) tests, validates and publishes
+one recipe at a time, for a person in a terminal or an agent driving it: the agent is the repair loop,
+so the Studio's coordinator and agent slots (`workflow.rs`) stay in the GUI. Both front ends take the
+steps, their harness commands and the evidence rules from `pipeline.rs`, so a run is judged the same
+way in both. The two can run at once. The validation and tenant ledgers are saved by merging: a save
+re-reads the file and writes only the records this process changed, through a temporary file
+(`validation::save_merged`), and the Studio re-reads runs and the ledger when its window regains
+focus after either changed. A live test from the command line starts its own elevated worker (a
+`yds-cli.exe` launched with the worker argument; the worker still accepts only a peer that is its
+own executable), so its UAC prompt is the consent for that test; a user-scope recipe on this
+computer, which needs no elevation, needs a typed `yes` instead and is refused without a terminal.
+`publish` and `tenant` stand in for the Studio's confirmation dialogs with a gate: the development
+recipe must have passed its live install test and be unchanged since. `ylog` and `chat` are headless
+in `ystudio-core` too, but have no commands yet.
 
 ### Icon engine (`icons.rs`)
 

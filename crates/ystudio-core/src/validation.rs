@@ -68,22 +68,7 @@ impl Ledger {
     /// Writes this copy's new records over what is on disk now, keeping
     /// records another process saved meanwhile, and takes those in.
     pub fn save(&mut self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        let mut merged: BTreeMap<String, Record> = crate::read_text(&self.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        for id in &self.changed {
-            if let Some(record) = self.records.get(id) {
-                merged.insert(id.clone(), record.clone());
-            }
-        }
-        // A whole file or none: a reader never sees half a ledger.
-        let temp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&temp, serde_json::to_string_pretty(&merged)?).with_context(|| format!("writing {}", temp.display()))?;
-        std::fs::rename(&temp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
-        self.records = merged;
-        self.changed.clear();
-        Ok(())
+        save_merged(&self.path, &mut self.records, &mut self.changed)
     }
 
     pub fn get(&self, id: &str) -> Option<&Record> {
@@ -123,6 +108,30 @@ impl Ledger {
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.records.keys().map(String::as_str)
     }
+}
+
+/// Writes the `changed` entries of `records` over the JSON map at `path` as it
+/// is now, keeping entries another process saved meanwhile, and takes those
+/// into `records`. The file is replaced whole, so a reader never sees half of it.
+pub(crate) fn save_merged<T>(path: &Path, records: &mut BTreeMap<String, T>, changed: &mut BTreeSet<String>) -> Result<()>
+where
+    T: Serialize + serde::de::DeserializeOwned + Clone,
+{
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut merged: BTreeMap<String, T> = crate::read_text(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    for id in changed.iter() {
+        if let Some(record) = records.get(id) {
+            merged.insert(id.clone(), record.clone());
+        }
+    }
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_string_pretty(&merged)?).with_context(|| format!("writing {}", temp.display()))?;
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+    *records = merged;
+    changed.clear();
+    Ok(())
 }
 
 /// SHA-256 of a recipe, ignoring a UTF-8 BOM and CRLF/LF differences so a git

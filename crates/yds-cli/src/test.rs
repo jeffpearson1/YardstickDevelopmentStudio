@@ -62,7 +62,7 @@ pub fn default_target_text() -> String {
 }
 
 /// Runs a started process to the end, echoing its output.
-fn drive(out: &Out, mut proc: RunningProcess) -> (bool, String) {
+pub(crate) fn drive(out: &Out, mut proc: RunningProcess) -> (bool, String) {
     let mut sent = 0;
     loop {
         proc.poll();

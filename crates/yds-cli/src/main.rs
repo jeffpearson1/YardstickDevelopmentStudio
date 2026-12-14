@@ -6,6 +6,8 @@
 //! same evidence rules and the same validation ledger. A live test asks for
 //! its own UAC prompt, which is the user's consent for that one test.
 
+mod publish;
+mod tenant;
 mod test;
 
 use std::io::Write;
@@ -37,6 +39,11 @@ Usage:
                                   copy when there is one)
   yds-cli test <id> [options]     Lint, schema, lab download and package, dry run;
                                   with --live, then the live install test
+  yds-cli publish <id>            Open or update the recipe's pull request with its
+                                  test evidence (only once validated, unchanged)
+  yds-cli tenant <id> [--force-reupload]
+                                  Upload the validated recipe to the Intune tenant
+                                  as a test app (tenant validation must be on)
 
 Test options:
   --live              Also run the live install test (asks for UAC approval)
@@ -86,6 +93,7 @@ struct Args {
     live: bool,
     vm: Option<bool>,
     from: Option<pipeline::Step>,
+    force_reupload: bool,
     help: bool,
     version: bool,
 }
@@ -102,6 +110,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--live" => parsed.live = true,
             "--vm" => parsed.vm = Some(true),
             "--this-computer" => parsed.vm = Some(false),
+            "--force-reupload" => parsed.force_reupload = true,
             "--workspace" => parsed.workspace = Some(PathBuf::from(it.next().context("--workspace needs a folder")?)),
             "--from" => {
                 let name = it.next().context("--from needs a step")?;
@@ -262,6 +271,14 @@ fn run(args: &[String]) -> Result<u8> {
         "status" => status(&out, &ws, args.id.as_deref()),
         "lint" => lint(&out, &ws, args.id.as_deref()),
         "develop" => develop(&out, &ws, args.id.as_deref()),
+        "publish" => {
+            let (id, _) = recipe(&ws, args.id.as_deref())?;
+            publish::run(&out, &ws, &settings, &id)
+        }
+        "tenant" => {
+            let (id, _) = recipe(&ws, args.id.as_deref())?;
+            tenant::run(&out, &ws, &settings, &id, args.force_reupload)
+        }
         "test" => {
             let (id, path) = recipe(&ws, args.id.as_deref())?;
             let options = test::Options { live: args.live, vm: args.vm, from: args.from.unwrap_or(pipeline::Step::Lint) };

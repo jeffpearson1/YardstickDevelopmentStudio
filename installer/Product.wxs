@@ -51,6 +51,12 @@
           </Shortcut>
         </File>
       </Component>
+      <!-- The command line, for people and agents; its folder goes on the system
+           PATH so `yds-cli` works in any new terminal. Uninstalling removes both. -->
+      <Component Id="CliExe" Bitness="always64">
+        <File Id="CliExe" Source="$(var.CliExe)" Name="yds-cli.exe" KeyPath="yes" />
+        <Environment Id="CliOnPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+      </Component>
       <Component Id="LicenseFile" Bitness="always64">
         <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
       </Component>
