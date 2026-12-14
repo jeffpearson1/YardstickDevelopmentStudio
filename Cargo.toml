@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ystudio-core", "crates/ystudio"]
+members = ["crates/ystudio-core", "crates/ystudio", "crates/yds-cli"]
 
 [workspace.package]
 version = "0.15.0"
