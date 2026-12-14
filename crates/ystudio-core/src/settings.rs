@@ -2,11 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentBackend;
+
+static SETTINGS_PATH_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -242,7 +245,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Sends every load and save to `path` instead of `%APPDATA%`, for the rest
+    /// of the process. Tests call it so they never touch the real settings.
+    pub fn override_path(path: PathBuf) {
+        let _ = SETTINGS_PATH_OVERRIDE.set(path);
+    }
+
     pub fn default_path() -> PathBuf {
+        if let Some(path) = SETTINGS_PATH_OVERRIDE.get() {
+            return path.clone();
+        }
         dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("YardstickStudio").join("settings.json")
     }
 

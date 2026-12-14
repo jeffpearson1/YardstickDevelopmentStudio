@@ -485,6 +485,8 @@ impl StudioApp {
         ystudio_core::intake::Batch::override_root(std::env::temp_dir().join(format!("ystudio-test-batches-{}", std::process::id())));
         ystudio_core::chat::Store::override_root(std::env::temp_dir().join(format!("ystudio-test-chats-{}", std::process::id())));
         ystudio_core::tenant::override_work_dir(std::env::temp_dir().join(format!("ystudio-test-tenant-{}", std::process::id())));
+        // Views call save_settings(); it must never overwrite the real settings.json.
+        Settings::override_path(std::env::temp_dir().join(format!("ystudio-test-settings-{}.json", std::process::id())));
         // A working repository git rejects at once (no such transport), so no network call.
         let mut settings = Settings::default();
         settings.set_working_repo("test://no-network");
@@ -2565,6 +2567,16 @@ mod bench_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn test_apps_never_save_to_the_real_settings_file() {
+        let real = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("YardstickStudio").join("settings.json");
+        let before = std::fs::read(&real).ok();
+        let (_dir, mut app) = crate::workflow::tests::fake_app();
+        app.save_settings();
+        assert!(Settings::default_path().starts_with(std::env::temp_dir()));
+        assert_eq!(std::fs::read(&real).ok(), before, "a test overwrote %APPDATA%\\YardstickStudio\\settings.json");
+    }
 
     #[test]
     fn long_console_lines_keep_the_virtual_row_height() {
