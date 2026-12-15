@@ -2140,6 +2140,10 @@ fn console_row(ui: &mut Ui, status: ystudio_core::chat::Status, label: &str, det
     resp.on_hover_text(format!("{label} · {}", status.label()))
 }
 
+/// After this long without output, a running job's header says so, so a step
+/// that is working silently does not look stuck.
+const QUIET_NOTE_SECS: u64 = 30;
+
 /// Renders a process log with cancel/copy controls. Shared by the console,
 /// Test Bench and Agent views.
 pub fn job_log(ui: &mut Ui, proc: &mut RunningProcess, salt: &str) {
@@ -2148,6 +2152,13 @@ pub fn job_log(ui: &mut Ui, proc: &mut RunningProcess, salt: &str) {
             let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
             theme::paint_status_dot(ui, dot.center(), ystudio_core::chat::Status::Working);
             ui.label(format!("Running {}", fmt_duration(proc.elapsed())));
+            if let Some(quiet) = proc.quiet_for().filter(|q| q.as_secs() >= QUIET_NOTE_SECS) {
+                ui.label(RichText::new(format!("· no output for {}", fmt_duration(quiet))).small().weak())
+                    .on_hover_text(
+                        "The process is still running; it has just not printed anything lately. Steps that copy or \
+                         compress large media (a manual-download recipe's staged files, packaging) work silently.",
+                    );
+            }
             if ui.button("\u{E71A}  Cancel").clicked() {
                 proc.cancel();
             }
