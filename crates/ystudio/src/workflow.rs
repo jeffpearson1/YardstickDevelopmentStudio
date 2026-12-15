@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use eframe::egui::{self, RichText, Ui};
 use ystudio_core::agent::{self, AgentTask, Snapshot};
 use ystudio_core::harness::{self, Consent, InstallTestOptions};
-use ystudio_core::pipeline::{evidence_passes, last_error};
+use ystudio_core::pipeline::{build_machine_problem, environmental, evidence_passes, last_error};
 use ystudio_core::intake::BatchCheck;
 use ystudio_core::lint::{self, Severity};
 use ystudio_core::results::{self, Verdict};
@@ -733,18 +733,6 @@ fn track(app: &mut StudioApp, id: String, step: Step, job: Option<u64>, context:
     }
 }
 
-fn environmental(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    ["msi 1618", "exit code 1618", "exitcode: 1618", "another installation is already in progress",
-        "access is denied", "requires elevation", "elevation was cancelled", "user canceled", "user cancelled",
-        "intunewin32app module is not", "no licensed installer", "no installer found in",
-        "already installed", "already detected", "elevated worker ended", "refused by the elevated worker",
-        // The VM test script failed before or around the harness: the VM, not the recipe.
-        "yds-result {\"ok\":false",
-        // manualDownload media the user has to stage: no agent can fix that.
-        "no softwaredropbox path is configured", "nothing is staged in the software dropbox"].iter().any(|s| text.contains(s))
-}
-
 pub fn harness_finished(app: &mut StudioApp, step: Step, id: &str, ok: bool, started: SystemTime, text: String) {
     if app.workflow.run.as_ref().and_then(|r| r.current.as_ref()).is_none() { return; }
     let run = if matches!(step, Step::DryRun | Step::Live) {
@@ -761,7 +749,9 @@ pub fn harness_finished(app: &mut StudioApp, step: Step, id: &str, ok: bool, sta
         None if matches!(step, Step::DryRun | Step::Live) && ok => "no matching harness evidence".into(),
         None => last_error(&text),
     };
+    let why = build_machine_problem(&evidence).filter(|_| !passed).unwrap_or(why);
     let summary = format!("{}: {why}", step.title());
+    app.bench.note_build_machine(id, passed, &evidence);
     app.bench.steps.insert((id.into(), step), if passed {
         if warning { StepState::Warn } else { StepState::Pass }
     } else { StepState::Fail });
@@ -793,7 +783,13 @@ fn fail(app: &mut StudioApp, evidence: String, summary: String, blocker: bool) {
     let Some(run) = &mut app.workflow.run else { return };
     let Some(job) = run.current.clone() else { return };
     if !run.can_repair(&job, blocker) {
-        let prefix = if blocker { "Blocked (environment or incomplete harness evidence)" } else { "Checks failed" };
+        let prefix = if !blocker {
+            "Checks failed"
+        } else if summary.contains("Build machine:") {
+            "Blocked by this computer"
+        } else {
+            "Blocked (environment or incomplete harness evidence)"
+        };
         complete_current(app, false, format!("{prefix}: {summary}"));
         advance(app);
         return;
@@ -819,7 +815,7 @@ fn start_repair(app: &mut StudioApp, job: TestJob, evidence: String) {
     let evidence = if production.is_empty() { evidence } else { format!("{evidence}\n\n--- The failure in production that brought this recipe here ---\n{production}") };
     let task = AgentTask::Fix {
         id: id.clone(), evidence,
-        notes: "Fix only this recipe's failure. Studio will re-run every check after your reply. Do not run live installs yourself. For environmental blockers report STUDIO-BLOCKED: <reason> without editing the recipe.".into(),
+        notes: "Fix only this recipe's failure. Studio will re-run every check after your reply. Do not run live installs yourself. For environmental blockers report STUDIO-BLOCKED: <reason> without editing the recipe. A build tool the recipe needs (7-Zip, say) is not a blocker: declare it in buildTools and use Get-YardstickBuildTool.".into(),
     };
     if app.ws.is_none() {
         return;
@@ -993,6 +989,8 @@ pub fn stop(app: &mut StudioApp, cancel: bool) {
 
 pub fn progress(app: &mut StudioApp, ui: &mut Ui) {
     crate::elevation::strip(app, ui);
+    let tested: Vec<String> = app.bench.build_machine.keys().cloned().collect();
+    crate::views::build_machine_banner(app, ui, &tested);
     // One line: a long blocker reason must not push the page over the logs.
     let message = |ui: &mut Ui, text: &str| {
         ui.add(egui::Label::new(text).truncate()).on_hover_text(text);
@@ -1053,9 +1051,7 @@ pub(crate) mod tests {
     #[test]
     fn environmental_failures_do_not_trigger_recipe_repairs() {
         assert!(environmental("MSI exit code 1618"));
-        assert!(environmental("App already installed; refusing without -Force"));
-        assert!(environmental("Recipe sets manualDownload but no SoftwareDropbox path is configured in preferences.yaml."));
-        assert!(environmental("Nothing is staged in the software dropbox for 'autodeskrevit' (folder 'Revit')."));
+        assert!(environmental("Build machine: 7-Zip is not installed, and Yardstick could not download its pinned copy"));
         assert!(!environmental("PostInstallDetect failed: wrong detection rule"));
     }
 
@@ -1109,13 +1105,15 @@ pub(crate) mod tests {
         let user = text.replace("id: broken", "id: user").replace("displayName: App", "displayName: App\ninstallExperience: user");
         std::fs::write(root.join(r"Recipes\Development\user.yaml"), user).unwrap();
         std::fs::write(root.join(r"Recipes\Development\present.yaml"), text.replace("id: broken", "id: present")).unwrap();
+        std::fs::write(root.join(r"Recipes\Development\notool.yaml"), text.replace("id: broken", "id: notool")).unwrap();
         let ws = ystudio_core::workspace::Workspace::open(root, &[], &[]).unwrap();
         std::fs::create_dir_all(&ws.layout.harness).unwrap();
         let trace = harness::ps_quote(&root.join("trace.txt").to_string_lossy());
         std::fs::write(ws.layout.harness.join("Test-RecipeSchema.ps1"),
             format!("param([string]$RecipePath)\nAdd-Content -LiteralPath {trace} -Value Schema\nif ([IO.Path]::GetFileNameWithoutExtension($RecipePath) -eq 'broken') {{ throw 'Fake schema failure' }}\n")).unwrap();
         std::fs::write(ws.layout.harness.join("Invoke-RecipeLab.ps1"),
-            format!("param([string]$RecipePath, [string]$Stage)\nAdd-Content -LiteralPath {trace} -Value $Stage\n")).unwrap();
+            format!("param([string]$RecipePath, [string]$Stage)\nAdd-Content -LiteralPath {trace} -Value $Stage\n\
+                     if ([IO.Path]::GetFileNameWithoutExtension($RecipePath) -eq 'notool') {{ throw 'Build machine: 7-Zip is not installed, and Yardstick could not download its pinned copy into ''C:\\Tools'': offline' }}\n")).unwrap();
         let artifacts = harness::ps_quote(&ws.layout.harness_artifacts.to_string_lossy());
         std::fs::write(ws.layout.harness.join("Invoke-RecipeInstallTest.ps1"), format!(r#"
 param([string[]]$RecipePath, [switch]$WhatIf, [switch]$NoElevate, [switch]$DiscardInstaller, [switch]$ElevatedChild,
@@ -1226,6 +1224,21 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
             "present: Blocked (environment or incomplete harness evidence): Install test (dry run): overall Blocked: PreDetect Blocked (App is already installed)"
         );
         assert!(!app.jobs.iter().any(|j| matches!(j.kind, JobKind::WorkflowRepair { .. })));
+    }
+
+    #[test]
+    fn a_build_tool_yardstick_could_not_get_blocks_without_repair_and_is_remembered() {
+        let (_dir, mut app) = fake_app();
+        start(&mut app, vec![Target { id: "notool".into(), items: Vec::new() }], Options { live: false, ..Options::default() }, true, false);
+        drain(&mut app);
+        let message = &app.workflow.message;
+        assert!(message.starts_with("notool: Blocked by this computer: Lab: download: Build machine: 7-Zip is not installed"), "{message}");
+        assert!(!app.jobs.iter().any(|j| matches!(j.kind, JobKind::WorkflowRepair { .. })));
+        let problem = app.bench.build_machine.get("notool").cloned().unwrap_or_default();
+        assert!(problem.starts_with("Build machine: 7-Zip is not installed") && problem.ends_with("offline"), "{problem}");
+        // A later passing check forgets it.
+        app.bench.note_build_machine("notool", true, "");
+        assert!(app.bench.build_machine.is_empty());
     }
 
     #[test]

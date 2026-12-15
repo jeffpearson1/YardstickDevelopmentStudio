@@ -254,6 +254,27 @@ pub fn sync_shared_content(ws: &Workspace, pwsh: &Path) -> Result<ProcessSpec> {
     Ok(pwsh_spec("Sync icons & overrides".into(), ws, pwsh, &body))
 }
 
+/// Gets the build tools `recipe` declares in `buildTools` into the workspace's
+/// Tools folder with Yardstick's own `Get-YardstickBuildTool`, as a test or a
+/// run would: an installed copy when there is one, otherwise Yardstick's pinned
+/// download. Installs nothing; writes only under Tools.
+pub fn get_build_tools(ws: &Workspace, pwsh: &Path, recipe: &Path) -> Result<ProcessSpec> {
+    ws.ensure_writable("download build tools into")?;
+    let root = ps_quote(&ws.root.to_string_lossy());
+    let body = format!(
+        "Import-Module (Join-Path {root} 'Yardstick.psd1') -Force -ErrorAction Stop; \
+         $recipe = Get-Content -LiteralPath {recipe} -Raw | ConvertFrom-Yaml; \
+         $recipe = Merge-RecipeWithBase -Recipe $recipe -RecipesPath @({development}, {recipes}); \
+         $names = @($recipe['buildTools'] | Where-Object {{ $_ }}); \
+         if (-not $names) {{ Write-Output 'This recipe declares no build tools.' }}; \
+         foreach ($name in $names) {{ $path = Get-YardstickBuildTool -Name $name -ToolsPath (Join-Path {root} 'Tools'); Write-Output \"Build tool ${{name}}: $path\" }}",
+        recipe = ps_quote(&recipe.to_string_lossy()),
+        development = ps_quote(&ws.layout.development_recipes.to_string_lossy()),
+        recipes = ps_quote(&ws.layout.recipes.to_string_lossy()),
+    );
+    Ok(pwsh_spec("Get build tools".into(), ws, pwsh, &body))
+}
+
 /// Copies icons that the destination lacks (icons are not in Git). Reads the
 /// source only; never overwrites. Returns the number copied.
 pub fn copy_missing_icons(from: &Path, to: &Path) -> Result<usize> {
@@ -383,6 +404,18 @@ installExperience: User
         assert!(body(&spec).contains("Sync-RecipeHarnessSharedContent"));
         let prod = Workspace::open(d.path(), &[d.path().to_path_buf()], &[]).unwrap();
         assert!(sync_shared_content(&prod, Path::new("pwsh")).is_err());
+    }
+
+    #[test]
+    fn build_tools_go_into_the_workspace_tools_and_never_production() {
+        let (d, ws) = dev_ws();
+        let recipe = ws.layout.development_recipes.join("app.yaml");
+        let spec = get_build_tools(&ws, Path::new("pwsh"), &recipe).unwrap();
+        assert!(body(&spec).contains("Get-YardstickBuildTool -Name $name -ToolsPath (Join-Path"));
+        assert!(body(&spec).contains(&ps_quote(&recipe.to_string_lossy())));
+        assert!(body(&spec).contains("Merge-RecipeWithBase"));
+        let prod = Workspace::open(d.path(), &[d.path().to_path_buf()], &[]).unwrap();
+        assert!(get_build_tools(&prod, Path::new("pwsh"), &recipe).is_err());
     }
 
     #[test]

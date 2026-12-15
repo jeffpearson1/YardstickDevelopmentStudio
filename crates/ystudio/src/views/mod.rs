@@ -553,6 +553,78 @@ pub fn dropbox_banner(app: &mut StudioApp, ui: &mut Ui, ids: &[String]) {
     ui.add_space(6.0);
 }
 
+/// Says when a recipe's checks stopped because this computer lacks a build tool
+/// the recipe declares (`buildTools`) and Yardstick could not get it, and offers
+/// to try again. Shown for `ids` with a remembered `Build machine:` problem.
+pub fn build_machine_banner(app: &mut StudioApp, ui: &mut Ui, ids: &[String]) {
+    let problems: Vec<(String, String)> = ids
+        .iter()
+        .filter_map(|id| app.bench.build_machine.get(id).map(|p| (id.clone(), p.clone())))
+        .collect();
+    if problems.is_empty() {
+        return;
+    }
+    let busy = app.job_running(|k| matches!(k, crate::app::JobKind::BuildTools { .. }));
+    let mut get = None;
+    let mut dismiss = None;
+    theme::banner(ui, theme::amber(), |ui| {
+        ui.label(RichText::new("This computer is missing a build tool").semibold().color(theme::amber()));
+        for (id, problem) in &problems {
+            ui.label(format!("{id}: {problem}"));
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("\u{E896}  Get build tools"))
+                    .on_hover_text("Runs Yardstick's Get-YardstickBuildTool for the tools this recipe declares: an installed copy if there is one, otherwise Yardstick's pinned download into Tools. Nothing is installed.")
+                    .clicked()
+                {
+                    get = Some(id.clone());
+                }
+                if ui.button("Dismiss").clicked() {
+                    dismiss = Some(id.clone());
+                }
+            });
+        }
+        ui.label(RichText::new("The recipe is not at fault, so no agent is sent to change it. Test it again once the tool is there.").small());
+    });
+    if let Some(id) = dismiss {
+        app.bench.build_machine.remove(&id);
+    }
+    if let Some(id) = get {
+        start_build_tools(app, &id);
+    }
+    ui.add_space(6.0);
+}
+
+/// Starts Yardstick's `Get-YardstickBuildTool` for the tools recipe `id` declares.
+fn start_build_tools(app: &mut StudioApp, id: &str) {
+    let Some(ws) = &app.ws else { return };
+    let Some(path) = ystudio_core::pipeline::recipe_path(ws, id) else {
+        app.error(format!("Could not find the recipe {id}."));
+        return;
+    };
+    match ystudio_core::harness::get_build_tools(ws, &app.pwsh(), &path) {
+        Ok(spec) => {
+            app.start_job(spec, crate::app::JobKind::BuildTools { recipe_id: id.to_string() });
+        }
+        Err(e) => app.error(format!("{e:#}")),
+    }
+}
+
+/// `Get-YardstickBuildTool` finished for recipe `id`.
+pub fn build_tools_finished(app: &mut StudioApp, job: u64, id: &str, ok: bool, text: &str) {
+    if ok {
+        app.bench.build_machine.remove(id);
+        app.notify(format!("The build tools {id} needs are ready. Test it again."));
+    } else {
+        if let Some(problem) = ystudio_core::pipeline::build_machine_problem(text) {
+            app.bench.build_machine.insert(id.to_string(), problem);
+        }
+        app.console_job = Some(job);
+        app.console_open = true;
+        app.error(format!("Could not get the build tools {id} needs - see the console."));
+    }
+}
+
 pub fn open_in_explorer(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }

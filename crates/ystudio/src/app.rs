@@ -116,6 +116,8 @@ pub enum JobKind {
     Setup { result: PathBuf },
     /// `winget install` of a missing tool, or `gh auth setup-git`.
     InstallTool,
+    /// Yardstick's `Get-YardstickBuildTool` for the build tools a recipe declares.
+    BuildTools { recipe_id: String },
     /// The read-only tenant connection check; `result` is the report it writes.
     TenantCheck { result: PathBuf },
     /// The read-only test VM check of this computer; `result` is the report it writes.
@@ -448,6 +450,9 @@ pub struct BenchState {
     pub vm: Option<bool>,
     /// A live test for the test VM waiting for the elevated session: (recipe id, path).
     pub vm_pending: Option<(String, PathBuf)>,
+    /// Recipes whose last check stopped on a build tool this computer lacks and
+    /// Yardstick could not get, with Yardstick's `Build machine:` line.
+    pub build_machine: BTreeMap<String, String>,
 }
 
 impl Default for BenchState {
@@ -463,11 +468,26 @@ impl Default for BenchState {
             last_run: None,
             vm: None,
             vm_pending: None,
+            build_machine: BTreeMap::new(),
         }
     }
 }
 
 impl BenchState {
+    /// Remembers (or, once a check passes, forgets) that `id`'s checks stopped on
+    /// a build tool this computer lacks, for [`crate::views::build_machine_banner`].
+    pub fn note_build_machine(&mut self, id: &str, passed: bool, output: &str) {
+        match ystudio_core::pipeline::build_machine_problem(output).filter(|_| !passed) {
+            Some(problem) => {
+                self.build_machine.insert(id.to_string(), problem);
+            }
+            None if passed => {
+                self.build_machine.remove(id);
+            }
+            None => {}
+        }
+    }
+
     fn take_live_consent(&mut self) -> harness::Consent {
         if std::mem::take(&mut self.live_ack) {
             harness::Consent::Confirmed
@@ -1314,6 +1334,7 @@ impl StudioApp {
                     self.bench.last_run = run;
                 }
                 self.bench.steps.insert((recipe_id.clone(), step), state);
+                self.bench.note_build_machine(&recipe_id, state != StepState::Fail, &text);
                 if state == StepState::Fail {
                     self.bench.queue.clear();
                     self.error(format!("{} failed for {recipe_id}.", step.title()));
@@ -1486,6 +1507,7 @@ impl StudioApp {
                 }
             }
             JobKind::InstallTool => views::tools::install_finished(self, ok),
+            JobKind::BuildTools { recipe_id } => views::build_tools_finished(self, id, &recipe_id, ok, &text),
             JobKind::TenantCheck { result } => views::tenant::check_finished(self, ok, &result),
             JobKind::VmCheck { result } => views::vm::check_finished(self, ok, &result),
             JobKind::VmBuild => views::vm::build_finished(self, id),

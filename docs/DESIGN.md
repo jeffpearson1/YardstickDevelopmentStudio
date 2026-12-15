@@ -224,7 +224,12 @@ is `Pass`; it has not tested uninstall, post-uninstall detection or residue.
    returned to an `AgentTask::Fix`, then all checks restart. The default limit is five
    test attempts (the first check plus at most four repairs); environmental blockers,
    cancellation, missing recipes and missing/skipped evidence stop automatic repair.
-   The agent itself is still forbidden from running live installs.
+   The agent itself is still forbidden from running live installs. The environmental
+   phrases live in `pipeline::environmental`, shared with `yds-cli`, which reports such a
+   failure as blocked (exit 2). They include Yardstick's `Build machine:` error: a build tool
+   the recipe declares in `buildTools` that Yardstick could not get. The Test Bench and
+   Recipe Builder then show a banner with **Get build tools**, which runs
+   `Get-YardstickBuildTool` for that recipe's tools (`harness::get_build_tools`).
 
    The run is a **test coordinator**: test requests queue in arrival order and the harness
    takes one app at a time, because Windows runs one installation at a time. A recipe that

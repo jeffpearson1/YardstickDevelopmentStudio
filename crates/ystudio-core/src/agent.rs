@@ -336,7 +336,9 @@ pub fn guardrails(ws: &Workspace, production_paths: &[PathBuf]) -> String {
          8. When automatic testing is enabled, Studio runs the full test-and-repair pipeline after you finish. Run safe checks to inform your work, \
             but do not run live tests yourself or claim validation. On a repair task, fix the supplied failure, \
             then return so Studio can re-run the harness. If the cause is environmental, do not edit the recipe: \
-            finish with `STUDIO-BLOCKED: <reason>` as well as the recipe report.\n\n\
+            finish with `STUDIO-BLOCKED: <reason>` as well as the recipe report. A tool the package build needs \
+            (7-Zip, say) is not a blocker: declare it in `buildTools` and get it with `Get-YardstickBuildTool`, \
+            which downloads Yardstick's pinned copy. Only a `Build machine:` error from Yardstick is.\n\n\
          Finish with the skill's final report (recipe path, resolved version, vendor sources, schema and -WhatIf \
          results, warnings, harness summary directory), then a line `STUDIO-RECIPES: <comma-separated ids you created or changed>`.\n",
         root = ws.root.display(),

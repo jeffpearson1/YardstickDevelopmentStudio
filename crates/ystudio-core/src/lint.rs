@@ -7,7 +7,7 @@
 
 use regex::Regex;
 
-use crate::fields::{self, ALWAYS_REQUIRED, PLACEHOLDER_FIELDS, PLACEHOLDERS, RESERVED_VARIABLES, RETIRED_FIELDS, VALIDATED_ENUMS};
+use crate::fields::{self, ALWAYS_REQUIRED, BUILD_TOOLS, PLACEHOLDER_FIELDS, PLACEHOLDERS, RESERVED_VARIABLES, RETIRED_FIELDS, VALIDATED_ENUMS};
 use crate::recipe::{RecipeDoc, scalar_to_string};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -375,6 +375,50 @@ pub fn lint(own: &RecipeDoc, ctx: &LintContext) -> Vec<Diagnostic> {
         out.push(Diagnostic::new(Severity::Hint, Some("urlRedirects"), "urlRedirects should be a boolean (true/false).", false));
     }
 
+    // buildTools, as Yardstick's schema check reads it.
+    let mut build_tools = Vec::new();
+    match doc.get_ci("buildTools") {
+        Some(v) if v.is_null() => {}
+        Some(v) => match v.as_sequence() {
+            Some(items) => {
+                for item in items {
+                    let name = scalar_to_string(item).unwrap_or_default();
+                    if BUILD_TOOLS.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                        build_tools.push(name.to_ascii_lowercase());
+                    } else {
+                        out.push(Diagnostic::new(
+                            Severity::Error,
+                            Some("buildTools"),
+                            format!("Unknown build tool '{name}' in 'buildTools'. Known build tools: {}", BUILD_TOOLS.join(", ")),
+                            false,
+                        ));
+                    }
+                }
+            }
+            None => out.push(Diagnostic::new(
+                Severity::Error,
+                Some("buildTools"),
+                "Field 'buildTools' must be a list of build tool names, such as [7zip]",
+                false,
+            )),
+        },
+        None => {}
+    }
+    // A script that looks for 7-Zip itself fails on a build machine without it.
+    if !build_tools.iter().any(|t| t == "7zip") && !own.is_set("base") {
+        let hand_rolled = ["preDownloadScript", "downloadScript", "postDownloadScript"]
+            .into_iter()
+            .find(|field| script(field).to_ascii_lowercase().contains("7z.exe"));
+        if let Some(field) = hand_rolled {
+            out.push(Diagnostic::new(
+                Severity::Warning,
+                Some(field),
+                "This script uses 7-Zip. Declare buildTools: [7zip] and get it with Get-YardstickBuildTool 7zip -ToolsPath $Tools, so a build machine without 7-Zip gets Yardstick's pinned copy.",
+                false,
+            ));
+        }
+    }
+
     out.sort_by_key(|d| d.severity);
     out
 }
@@ -440,6 +484,22 @@ detectionType: msi
         let e = errors(&GOOD.replace("detectionType: msi", "detectionType: file\ninstallExperience: machine"));
         assert!(e.iter().any(|m| m.contains("Invalid value 'machine'")));
         assert!(e.iter().any(|m| m.contains("fileDetectionPath")));
+    }
+
+    #[test]
+    fn build_tools_must_be_a_list_of_known_tools() {
+        assert!(errors(&format!("{GOOD}buildTools: [7zip]\n")).is_empty());
+        assert!(errors(&format!("{GOOD}buildTools: [winrar]\n")).iter().any(|m| m == "Unknown build tool 'winrar' in 'buildTools'. Known build tools: 7zip"));
+        assert!(errors(&format!("{GOOD}buildTools: 7zip\n")).iter().any(|m| m.contains("must be a list")));
+    }
+
+    #[test]
+    fn a_script_using_7zip_should_declare_it() {
+        let icon = |_: &str| true;
+        let uses = format!("{GOOD}postDownloadScript: |\n  & (Join-Path $env:ProgramFiles '7-Zip\\7z.exe') x $fileName\n");
+        let warned = |text: &str| lint_text(text, &ctx(&icon)).iter().any(|d| d.severity == Severity::Warning && d.message.contains("buildTools: [7zip]"));
+        assert!(warned(&uses));
+        assert!(!warned(&format!("{uses}buildTools: [7zip]\n")));
     }
 
     #[test]
