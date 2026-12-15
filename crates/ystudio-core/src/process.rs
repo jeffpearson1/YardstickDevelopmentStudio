@@ -191,6 +191,8 @@ pub struct RunningProcess {
     pub lines: Vec<LogLine>,
     pub exit: Option<Option<i32>>,
     pub finished_at: Option<Instant>,
+    /// When the last output line arrived (`started` until the first one).
+    pub last_output: Instant,
     pub cancelled: bool,
     /// Asks whoever runs a remote process to stop it.
     canceller: Option<Box<dyn FnMut() + Send>>,
@@ -219,7 +221,8 @@ impl RunningProcess {
         });
 
         let echo = LogLine { stream: Stream::Studio, text: format!("> {}", spec.display()) };
-        Ok(Self { spec, started: Instant::now(), pid, rx, lines: vec![echo], exit: None, finished_at: None, cancelled: false, canceller: None })
+        let started = Instant::now();
+        Ok(Self { spec, started, pid, rx, lines: vec![echo], exit: None, finished_at: None, last_output: started, cancelled: false, canceller: None })
     }
 
     /// A process that runs elsewhere; its output and exit arrive through the
@@ -227,8 +230,9 @@ impl RunningProcess {
     pub fn remote(spec: ProcessSpec, note: &str, waker: Option<Waker>, cancel: Box<dyn FnMut() + Send>) -> (Self, Feed) {
         let (tx, rx) = channel();
         let echo = LogLine { stream: Stream::Studio, text: format!("> ({note}) {}", spec.display()) };
+        let started = Instant::now();
         let proc = Self {
-            spec, started: Instant::now(), pid: 0, rx, lines: vec![echo], exit: None, finished_at: None, cancelled: false,
+            spec, started, pid: 0, rx, lines: vec![echo], exit: None, finished_at: None, last_output: started, cancelled: false,
             canceller: Some(cancel),
         };
         (proc, Feed { tx, waker })
@@ -240,7 +244,10 @@ impl RunningProcess {
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
             match ev {
-                Event::Line(l) => self.lines.push(l),
+                Event::Line(l) => {
+                    self.lines.push(l);
+                    self.last_output = Instant::now();
+                }
                 Event::Exited(code) => {
                     if self.exit.is_some() {
                         continue;
@@ -265,6 +272,12 @@ impl RunningProcess {
 
     pub fn succeeded(&self) -> bool {
         matches!(self.exit, Some(Some(0))) && !self.cancelled
+    }
+
+    /// How long a running process has printed nothing; None once it ends.
+    /// Steps that copy or compress large media stay silent for minutes.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        self.is_running().then(|| self.last_output.elapsed())
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -673,6 +686,20 @@ mod tests {
         p.poll();
         assert!(!p.is_running() && p.cancelled && !p.succeeded());
         assert!(p.lines.iter().any(|l| l.text == "hello"));
+    }
+
+    #[test]
+    fn quiet_time_restarts_with_each_line_and_ends_with_the_process() {
+        let spec = ProcessSpec::new("remote", "pwsh", &std::env::temp_dir());
+        let (mut p, feed) = RunningProcess::remote(spec, "elevated", None, Box::new(|| {}));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(p.quiet_for().unwrap() >= Duration::from_millis(50));
+        feed.line(Stream::Stdout, "copying".into());
+        p.poll();
+        assert!(p.quiet_for().unwrap() < Duration::from_millis(50));
+        feed.exited(Some(0));
+        p.poll();
+        assert_eq!(p.quiet_for(), None);
     }
 
     #[test]
