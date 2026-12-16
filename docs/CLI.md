@@ -53,7 +53,7 @@ VM when *Settings → Test machine* prefers it and it is ready, otherwise this c
 | --- | --- |
 | 0 | Passed (or the command had nothing to judge). |
 | 1 | A check failed, or the recipe is not validated for `publish` or `tenant`. The recipe needs work. |
-| 2 | Could not run: bad usage, no workspace, the UAC prompt was declined, the test VM is not ready, the tenant is not set up. Not a verdict on the recipe. |
+| 2 | Could not run, or a check failed because of this computer rather than the recipe: bad usage, no workspace, the UAC prompt was declined, the test VM is not ready, the tenant is not set up, another installation was in progress (MSI 1618), or a build tool the recipe declares that Yardstick could not get (the summary starts `Build machine:`). Not a verdict on the recipe. |
 
 ## What needs a person
 
@@ -91,8 +91,8 @@ The `test` result looks like:
   "passed": false,
   "blocked": false,
   "steps": [
-    { "step": "lint", "passed": true, "warning": false, "summary": "Studio lint: passed" },
-    { "step": "live", "passed": false, "warning": false,
+    { "step": "lint", "passed": true, "warning": false, "blocked": false, "summary": "Studio lint: passed" },
+    { "step": "live", "passed": false, "warning": false, "blocked": false,
       "summary": "Install test (LIVE): overall Fail: PostInstallDetect Fail (...)" }
   ],
   "lint": [],

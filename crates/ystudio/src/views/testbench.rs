@@ -25,6 +25,7 @@ pub fn show(app: &mut StudioApp, ui: &mut Ui) {
     let busy = testing || single_step || crate::workflow::exclusive_busy(app) || app.workflow.request.is_some();
 
     super::dropbox_banner(app, ui, std::slice::from_ref(&id));
+    super::build_machine_banner(app, ui, std::slice::from_ref(&id));
     if matches!(app.ws.as_ref().map(|w| &w.kind), Some(WorkspaceKind::Unconfigured)) {
         theme::banner(ui, theme::amber(), |ui| {
             ui.label("This clone is not set up for development yet, so schema and lab runs may fail. Set it up from Home (Set up this clone).");

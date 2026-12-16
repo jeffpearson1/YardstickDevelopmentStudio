@@ -149,6 +149,9 @@ pub const RETIRED_FIELDS: &[(&str, &str)] = &[
 
 pub const PLACEHOLDERS: &[&str] = &["filename", "version", "productcode"];
 
+/// The names a recipe can list in `buildTools` (Yardstick's `Get-YardstickBuildToolName`).
+pub const BUILD_TOOLS: &[&str] = &["7zip"];
+
 /// Fields whose values have `<filename>`/`<version>`/`<productcode>` expanded.
 pub const PLACEHOLDER_FIELDS: &[&str] = &[
     "installScript",
@@ -192,6 +195,7 @@ pub const FIELDS: &[FieldSpec] = &[
     f!("downloadScript", Scripts, Script, false, "Full custom download (auth, cookies, Selenium). Working dir is $BuildSpace\\$id\\$version."),
     f!("postDownloadScript", Scripts, Script, false, "Inspect/extract the payload; may reassign $fileName."),
     f!("postRunScript", Scripts, Script, false, "Runs in the main loop's finally; must tolerate a recipe that never downloaded."),
+    f!("buildTools", Scripts, List, false, "Tools the package build needs, e.g. [7zip]. Yardstick gets a pinned copy; scripts call Get-YardstickBuildTool 7zip -ToolsPath $Tools."),
     // Install
     f!("installScript", Install, Text, true, "cmd.exe command line, e.g. msiexec /i <filename> /qn /norestart."),
     f!("uninstallScript", Install, Text, true, "cmd.exe command line, e.g. msiexec /x <productcode> /qn /norestart."),
@@ -291,7 +295,7 @@ mod tests {
         "dependentLinkUpdateTimeoutSeconds",
         "supersedence", "uninstallPreviousVersion", "autoUpdateOnAssignment", "autoUpdate",
         "groupSkipAutoUpdates",
-        "base",
+        "base", "buildTools",
     ];
 
     #[test]

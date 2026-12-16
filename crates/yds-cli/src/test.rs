@@ -187,7 +187,7 @@ fn lint_step(out: &Out, ws: &Workspace, id: &str, path: &Path) -> Result<(Judgem
     let errors: Vec<&str> = diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| d.message.as_str()).collect();
     let summary = if passed { format!("{}: passed", Step::Lint.title()) } else { format!("{}: {}", Step::Lint.title(), errors.join("; ")) };
     let warning = diagnostics.iter().any(|d| d.severity == Severity::Warning);
-    Ok((Judgement { passed, warning, summary }, diagnostics))
+    Ok((Judgement { passed, warning, summary, blocked: false }, diagnostics))
 }
 
 pub fn run(out: &Out, ws: &Workspace, settings: &Settings, id: &str, path: &Path, options: &Options) -> Result<u8> {
@@ -217,16 +217,17 @@ pub fn run(out: &Out, ws: &Workspace, settings: &Settings, id: &str, path: &Path
                 break;
             }
         };
-        let mark = if !judgement.passed { "FAILED" } else if judgement.warning { "passed with warnings" } else { "passed" };
+        let mark = if judgement.blocked { "BLOCKED" } else if !judgement.passed { "FAILED" } else if judgement.warning { "passed with warnings" } else { "passed" };
         let detail = judgement.summary.strip_prefix(&format!("{}: ", step.title())).unwrap_or(&judgement.summary);
         if detail == "passed" {
             out.line(&format!("{}: {mark}", step.title()));
         } else {
             out.line(&format!("{}: {mark}: {detail}", step.title()));
         }
-        steps.push(json!({ "step": step.key(), "passed": judgement.passed, "warning": judgement.warning, "summary": judgement.summary }));
+        steps.push(json!({ "step": step.key(), "passed": judgement.passed, "warning": judgement.warning, "blocked": judgement.blocked, "summary": judgement.summary }));
         if !judgement.passed {
-            code = FAILED;
+            // This computer, not the recipe (a build tool Yardstick could not get, MSI 1618, ...).
+            code = if judgement.blocked { BLOCKED } else { FAILED };
             break;
         }
     }

@@ -117,6 +117,9 @@ pub struct Judgement {
     pub warning: bool,
     /// One line: the step and why it failed or what it found.
     pub summary: String,
+    /// Failed because of this computer or its setup (see [`environmental`]),
+    /// not the recipe: no edit to the recipe can fix it.
+    pub blocked: bool,
 }
 
 /// Judges a finished harness step. `run` is the newest install-test run since
@@ -127,13 +130,20 @@ pub fn judge(step: Step, id: &str, ok: bool, run: Option<&InstallRun>, output: &
     let evidence_step = matches!(step, Step::DryRun | Step::Live);
     let passed = evidence_passes(step, ok, result) && (!evidence_step || run.is_some_and(|r| r.error.is_none()));
     let warning = passed && result.is_some_and(|r| r.verdict() == Verdict::ValidatedWithWarnings);
+    let evidence = match result {
+        Some(r) => format!("{output}\n{r:?}"),
+        None => output.to_string(),
+    };
+    let blocked = !passed && environmental(&evidence);
     let why = match result {
+        // A build tool Yardstick could not get says more than the phase it stopped.
+        _ if !passed && build_machine_problem(&evidence).is_some() => build_machine_problem(&evidence).unwrap_or_default(),
         Some(r) => r.problems(),
         None if evidence_step && ok => "no matching harness evidence".into(),
         None if passed => "passed".into(),
         None => last_error(output),
     };
-    Judgement { passed, warning, summary: format!("{}: {why}", step.title()) }
+    Judgement { passed, warning, summary: format!("{}: {why}", step.title()), blocked }
 }
 
 /// Whether lint found errors (warnings still pass).
@@ -147,6 +157,33 @@ pub fn last_error(text: &str) -> String {
     let lines: Vec<&str> = lines.collect();
     let line = lines.iter().rev().find(|l| l.to_ascii_lowercase().contains("error")).or(lines.last());
     line.map_or_else(|| "no output".into(), |l| l.to_string())
+}
+
+/// Phrases in a failed step's output that mean the environment failed, not the
+/// recipe. No repair agent can fix them, so the Studio does not send one and
+/// `yds-cli` reports the test as blocked rather than failed.
+pub fn environmental(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["msi 1618", "exit code 1618", "exitcode: 1618", "another installation is already in progress",
+        "access is denied", "requires elevation", "elevation was cancelled", "user canceled", "user cancelled",
+        "intunewin32app module is not", "no licensed installer", "no installer found in",
+        "already installed", "already detected", "elevated worker ended", "refused by the elevated worker",
+        // The VM test script failed before or around the harness: the VM, not the recipe.
+        "yds-result {\"ok\":false",
+        // manualDownload media the user has to stage: no agent can fix that.
+        "no softwaredropbox path is configured", "nothing is staged in the software dropbox",
+        // A build tool the recipe declares in buildTools that Yardstick could not get.
+        "build machine:"].iter().any(|s| text.contains(s))
+}
+
+/// Yardstick's report that this computer lacks a build tool the recipe declares
+/// in `buildTools` and could not get it (`Get-YardstickBuildTool`): the first
+/// such line, from `Build machine:` on.
+pub fn build_machine_problem(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let at = line.find("Build machine:")?;
+        Some(line[at..].trim_end_matches(['"', ',', ')', '}']).trim().to_string())
+    })
 }
 
 #[cfg(test)]
@@ -185,5 +222,26 @@ mod tests {
         assert_eq!(failed.summary, "Lab: download: ERROR: 404 Not Found");
         assert_eq!(Step::Lint.action(Path::new("a.yaml")), None);
         assert!(matches!(Step::Live.action(Path::new("a.yaml")), Some(HarnessAction::InstallTest { options, .. }) if options.no_elevate && !options.what_if));
+        assert!(!failed.blocked, "a 404 is the recipe's to fix");
+    }
+
+    #[test]
+    fn a_build_tool_yardstick_could_not_get_blocks_and_is_named() {
+        let output = "== Lab\nDownloading...\nBuild machine: 7-Zip is not installed, and Yardstick could not download its pinned copy into 'C:\\Y\\Tools': timed out\nExited with code 1";
+        let judged = judge(Step::Download, "app", false, None, output);
+        assert!(!judged.passed && judged.blocked, "{judged:?}");
+        assert_eq!(judged.summary, "Lab: download: Build machine: 7-Zip is not installed, and Yardstick could not download its pinned copy into 'C:\\Y\\Tools': timed out");
+        assert_eq!(build_machine_problem("  error: \"Build machine: 7-Zip (7z.exe) was not found.\","), Some("Build machine: 7-Zip (7z.exe) was not found.".into()));
+        assert_eq!(build_machine_problem("all good"), None);
+    }
+
+    #[test]
+    fn environmental_failures_are_not_the_recipes() {
+        assert!(environmental("MSI exit code 1618"));
+        assert!(environmental("App already installed; refusing without -Force"));
+        assert!(environmental("Recipe sets manualDownload but no SoftwareDropbox path is configured in preferences.yaml."));
+        assert!(environmental("Nothing is staged in the software dropbox for 'autodeskrevit' (folder 'Revit')."));
+        assert!(environmental("Build machine: 7-Zip is not installed"));
+        assert!(!environmental("PostInstallDetect failed: wrong detection rule"));
     }
 }
